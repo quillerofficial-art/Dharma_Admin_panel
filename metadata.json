@@ -1,0 +1,6 @@
+{
+  "name": "Dharma Admin Panel",
+  "description": "Administration panel for Dharma Hindu learning application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

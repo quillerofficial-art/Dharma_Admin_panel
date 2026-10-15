@@ -1,0 +1,27 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --color-primary: #ea580c;
+}
+
+@layer base {
+  body {
+    @apply font-sans text-neutral-900 bg-[#fafafa] antialiased selection:bg-orange-100 selection:text-orange-900;
+  }
+}
+
+@layer components {
+  .admin-card {
+    @apply bg-white rounded-xl border border-neutral-200/80 shadow-[0_1px_3px_0_rgb(0,0,0,0.03)];
+  }
+
+  .admin-button-primary {
+    @apply inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-white bg-orange-600 hover:bg-orange-700 active:bg-orange-800 rounded-lg transition-colors shadow-xs disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .admin-button-secondary {
+    @apply inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-neutral-700 bg-white hover:bg-neutral-50 active:bg-neutral-100 border border-neutral-300 rounded-lg transition-colors disabled:opacity-50 disabled:pointer-events-none;
+  }
+}
