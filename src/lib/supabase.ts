@@ -22,3 +22,15 @@ export const supabase = createClient(
   supabaseAnonKey || 'placeholder-anon-key'
 );
 
+// Route Edge Function invocations through the same-origin proxy in browser
+// to prevent CORS preflight OPTIONS errors on Supabase Edge Functions
+if (typeof window !== 'undefined' && window.location?.origin) {
+  try {
+    (supabase.functions as any).url = `${window.location.origin}/functions/v1`;
+  } catch (e) {
+    console.warn('Could not set custom functions.url', e);
+  }
+}
+
+
+

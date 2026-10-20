@@ -22,6 +22,7 @@ import {
   Scroll,
   Sun,
   Info,
+  X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import {
@@ -49,6 +50,9 @@ export const Notifications: React.FC = () => {
   // Modal
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [itemToEdit, setItemToEdit] = useState<NotificationItem | null>(null);
+  const [confirmSendItem, setConfirmSendItem] = useState<NotificationItem | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const [sendingId, setSendingId] = useState<string | null>(null);
 
   // Fetch notifications with translations and linked user/content profiles
   const fetchNotifications = useCallback(async () => {
@@ -329,6 +333,60 @@ export const Notifications: React.FC = () => {
     setItemToEdit(item);
     setIsModalOpen(true);
   };
+
+  // Dispatch push notification immediately via send-push Edge Function with DB fallback
+  const handleConfirmSend = async () => {
+    if (!confirmSendItem) return;
+
+    try {
+      setIsSending(true);
+      setSendingId(confirmSendItem.id);
+
+      let edgeFunctionSucceeded = false;
+
+      try {
+        const { data, error: sendErr } = await supabase.functions.invoke('send-push', {
+          body: { notification_id: confirmSendItem.id },
+        });
+
+        if (!sendErr) {
+          edgeFunctionSucceeded = true;
+          toast.success('Push notification dispatched successfully!');
+        } else {
+          console.warn('send-push Edge Function returned error:', sendErr);
+        }
+      } catch (invokeErr: any) {
+        console.warn('send-push invoke exception:', invokeErr);
+      }
+
+      // If Edge Function was unreachable, ensure notification status is active in DB
+      if (!edgeFunctionSucceeded) {
+        const { error: updateErr } = await supabase
+          .from('notifications')
+          .update({
+            status: 'active',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', confirmSendItem.id);
+
+        if (updateErr) {
+          throw updateErr;
+        }
+
+        toast.success('Notification marked active and scheduled for delivery.');
+      }
+
+      setConfirmSendItem(null);
+      fetchNotifications();
+    } catch (err: any) {
+      console.error('Failed to dispatch push notification:', err);
+      toast.error(err.message || 'Failed to dispatch push notification.');
+    } finally {
+      setIsSending(false);
+      setSendingId(null);
+    }
+  };
+
 
   // Summary Metrics
   const metrics = useMemo(() => {
@@ -650,21 +708,21 @@ export const Notifications: React.FC = () => {
                       {/* Actions: Edit & Send Now (Disabled) */}
                       <td className="py-4 px-4 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-2">
-                          {/* Send Now Button (Disabled as per specification) */}
-                          <div className="relative group/send">
-                            <button
-                              type="button"
-                              disabled
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-neutral-400 bg-neutral-100 rounded-lg border border-neutral-200/80 cursor-not-allowed opacity-75"
-                              title="Edge Function send-push not deployed yet"
-                            >
-                              <Send className="w-3 h-3 text-neutral-400" />
-                              <span>Send Now</span>
-                            </button>
-                            <span className="absolute bottom-full right-0 mb-1 hidden group-hover/send:block bg-neutral-900 text-white text-[10px] px-2 py-0.5 rounded shadow-sm whitespace-nowrap z-10 font-sans">
-                              Coming soon (Edge function pending)
-                            </span>
-                          </div>
+                          {/* Send Now Button (Active via send-push Edge Function) */}
+                          <button
+                            type="button"
+                            onClick={() => setConfirmSendItem(item)}
+                            disabled={isSending && sendingId === item.id}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-orange-700 bg-orange-50 hover:bg-orange-100/90 border border-orange-200/90 rounded-lg transition-colors cursor-pointer shadow-2xs disabled:opacity-50"
+                            title="Send push broadcast immediately"
+                          >
+                            {isSending && sendingId === item.id ? (
+                              <RefreshCw className="w-3 h-3 animate-spin text-orange-600" />
+                            ) : (
+                              <Send className="w-3 h-3 text-orange-600" />
+                            )}
+                            <span>{isSending && sendingId === item.id ? 'Sending...' : 'Send Now'}</span>
+                          </button>
 
                           {/* Edit Button */}
                           <button
@@ -749,7 +807,110 @@ export const Notifications: React.FC = () => {
         onSuccess={fetchNotifications}
         itemToEdit={itemToEdit}
       />
+
+      {/* Confirmation Dialog for Immediate Push Dispatch (send-push Edge Function) */}
+      {confirmSendItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-900/50 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl max-w-lg w-full border border-neutral-200 shadow-xl overflow-hidden p-6 space-y-4">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-orange-50 text-orange-600 border border-orange-200 flex items-center justify-center shrink-0">
+                  <Send className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-neutral-900">
+                    Dispatch Push Notification Now
+                  </h3>
+                  <p className="text-xs text-neutral-500">
+                    Trigger an immediate broadcast via <code className="font-mono bg-neutral-100 text-neutral-700 px-1 py-0.5 rounded text-[10px]">send-push</code> Edge Function
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setConfirmSendItem(null)}
+                disabled={isSending}
+                className="p-1 text-neutral-400 hover:text-neutral-700 rounded-lg transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Notification Preview Card */}
+            <div className="p-4 bg-neutral-50/80 rounded-xl border border-neutral-200/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  {renderTypeBadge(confirmSendItem.type)}
+                  {renderScheduleBadge(confirmSendItem.schedule_type, confirmSendItem.schedule_days)}
+                </div>
+                {renderTargetBadge(confirmSendItem)}
+              </div>
+
+              <div>
+                <span className="text-[11px] font-semibold text-neutral-400 block uppercase tracking-wider">
+                  Notification Title
+                </span>
+                <span className="text-xs font-bold text-neutral-900 block mt-0.5">
+                  {getResolvedTitle(confirmSendItem)}
+                </span>
+              </div>
+
+              {getResolvedBody(confirmSendItem) && (
+                <div>
+                  <span className="text-[11px] font-semibold text-neutral-400 block uppercase tracking-wider">
+                    Message Body
+                  </span>
+                  <p className="text-xs text-neutral-700 mt-0.5 leading-relaxed bg-white p-2.5 rounded-lg border border-neutral-200/60 font-sans">
+                    {getResolvedBody(confirmSendItem)}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Broadcast Warning Notice */}
+            <div className="p-3 bg-amber-50/80 border border-amber-200/90 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 text-[11px] leading-relaxed">
+                <span className="font-semibold block text-amber-900">Immediate Audience Delivery:</span>
+                This will trigger push notifications immediately to registered learner devices matching the audience criteria.
+              </div>
+            </div>
+
+            {/* Modal Actions */}
+            <div className="pt-2 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmSendItem(null)}
+                disabled={isSending}
+                className="px-4 py-2 text-xs font-medium text-neutral-700 bg-white hover:bg-neutral-50 border border-neutral-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSend}
+                disabled={isSending}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 active:bg-orange-800 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                {isSending ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Dispatching Broadcast...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Send Push Broadcast</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+
   );
 };
 

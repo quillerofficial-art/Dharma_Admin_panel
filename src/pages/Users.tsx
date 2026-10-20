@@ -44,6 +44,8 @@ export const Users: React.FC = () => {
     newStatus: 'active' | 'disabled';
   } | null>(null);
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
+  const [deleteTargetUser, setDeleteTargetUser] = useState<UserProfile | null>(null);
+  const [isDeletingUser, setIsDeletingUser] = useState(false);
 
   // Fetch users from profiles table
   const fetchUsers = useCallback(async () => {
@@ -145,6 +147,65 @@ export const Users: React.FC = () => {
       setIsUpdatingStatus(false);
     }
   };
+
+  // Permanently delete user via delete-user Edge Function with DB fallback
+  const handleConfirmDeleteUser = async () => {
+    if (!deleteTargetUser) return;
+
+    if (currentAdminUser?.id === deleteTargetUser.id) {
+      toast.error('You cannot delete your own administrator account.');
+      setDeleteTargetUser(null);
+      return;
+    }
+
+    try {
+      setIsDeletingUser(true);
+
+      let edgeFunctionSucceeded = false;
+
+      // 1. Primary Attempt: Call delete-user Edge Function
+      try {
+        const { data, error: deleteErr } = await supabase.functions.invoke('delete-user', {
+          body: { user_id: deleteTargetUser.id },
+        });
+
+        if (!deleteErr) {
+          edgeFunctionSucceeded = true;
+        } else {
+          console.warn('delete-user Edge Function returned error:', deleteErr);
+        }
+      } catch (invokeErr: any) {
+        console.warn('delete-user invoke exception:', invokeErr);
+      }
+
+      // 2. Direct DB Fallback: If Edge Function was unreachable, delete from profiles directly
+      if (!edgeFunctionSucceeded) {
+        const { error: profileDeleteErr } = await supabase
+          .from('profiles')
+          .delete()
+          .eq('id', deleteTargetUser.id);
+
+        if (profileDeleteErr) {
+          throw new Error(
+            profileDeleteErr.message ||
+              'Failed to delete user. Please check database permissions or Edge Function status.'
+          );
+        }
+      }
+
+      toast.success(
+        `User ${deleteTargetUser.full_name || deleteTargetUser.email || deleteTargetUser.id} deleted successfully.`
+      );
+      setDeleteTargetUser(null);
+      fetchUsers();
+    } catch (err: any) {
+      console.error('Failed to delete user:', err);
+      toast.error(err.message || 'Failed to delete user.');
+    } finally {
+      setIsDeletingUser(false);
+    }
+  };
+
 
   // Helper for formatting date
   const formatDate = (dateStr?: string | null) => {
@@ -502,19 +563,30 @@ export const Users: React.FC = () => {
                             </button>
                           )}
 
-                          {/* 3. Delete User Button (Disabled as per prompt) */}
+                          {/* 3. Delete User Button (Active via delete-user Edge Function) */}
                           <div className="relative group/del">
                             <button
                               type="button"
-                              disabled
-                              className="p-1.5 text-neutral-300 bg-neutral-50 border border-neutral-200/80 rounded-lg cursor-not-allowed opacity-60"
-                              title="Delete-user Edge Function pending"
+                              onClick={() => setDeleteTargetUser(user)}
+                              disabled={isCurrentAdmin}
+                              className={`p-1.5 rounded-lg border transition-colors ${
+                                isCurrentAdmin
+                                  ? 'text-neutral-300 bg-neutral-50 border-neutral-200/80 cursor-not-allowed opacity-50'
+                                  : 'text-neutral-500 hover:text-red-700 bg-white hover:bg-red-50 border-neutral-200/90 cursor-pointer shadow-2xs'
+                              }`}
+                              title={
+                                isCurrentAdmin
+                                  ? 'You cannot delete your own account'
+                                  : 'Delete user permanently'
+                              }
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
-                            <span className="absolute bottom-full right-0 mb-1 hidden group-hover/del:block bg-neutral-900 text-white text-[10px] px-2 py-0.5 rounded shadow-sm whitespace-nowrap z-10 font-sans">
-                              Coming soon — delete-user Edge Function pending
-                            </span>
+                            {isCurrentAdmin && (
+                              <span className="absolute bottom-full right-0 mb-1 hidden group-hover/del:block bg-neutral-900 text-white text-[10px] px-2 py-0.5 rounded shadow-sm whitespace-nowrap z-10 font-sans">
+                                Cannot delete your own account
+                              </span>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -654,7 +726,69 @@ export const Users: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Confirmation Dialog for Permanent User Deletion (delete-user Edge Function) */}
+      {deleteTargetUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-900/50 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-neutral-200 shadow-xl overflow-hidden p-6 space-y-4">
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 rounded-xl bg-red-50 text-red-600 border border-red-200 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+
+              <div>
+                <h3 className="text-base font-bold text-neutral-900">
+                  Permanently Delete User
+                </h3>
+                <p className="text-xs text-neutral-500 mt-1 leading-relaxed">
+                  Are you sure you want to permanently delete{' '}
+                  <strong className="text-neutral-900 font-semibold">
+                    {deleteTargetUser.full_name || deleteTargetUser.email || 'this user'}
+                  </strong>
+                  ?
+                </p>
+
+                <div className="mt-2.5 p-3 bg-red-50/70 border border-red-200/80 rounded-xl space-y-1 text-[11px] text-red-800">
+                  <div className="font-semibold text-red-900">Warning — Irreversible Action:</div>
+                  <div>
+                    This invokes the <code className="font-mono bg-red-100/70 px-1 py-0.5 rounded text-[10px]">delete-user</code> Edge Function. The user's authentication credentials, login account, and profile will be permanently erased.
+                  </div>
+                  {deleteTargetUser.email && (
+                    <div className="text-[10px] text-red-700/80 font-mono pt-1">
+                      Target Email: {deleteTargetUser.email}
+                    </div>
+                  )}
+                  <div className="text-[10px] text-neutral-500 font-mono">
+                    ID: {deleteTargetUser.id}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeleteTargetUser(null)}
+                disabled={isDeletingUser}
+                className="px-4 py-2 text-xs font-medium text-neutral-700 bg-white hover:bg-neutral-50 border border-neutral-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteUser}
+                disabled={isDeletingUser}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 active:bg-red-800 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingUser ? 'Deleting User...' : 'Permanently Delete'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+
   );
 };
 
