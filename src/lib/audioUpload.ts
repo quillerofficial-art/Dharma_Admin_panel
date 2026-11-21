@@ -217,43 +217,24 @@ export async function getAdminAccessToken(): Promise<string> {
 }
 
 /**
- * Internal helper to call the deployed `generate-presigned-url` Edge Function.
- * Attempts same-origin `/functions/v1/generate-presigned-url` first (which works cleanly
- * through the Vite dev proxy without CORS preflight failures), and automatically falls back
- * to the direct Supabase Edge Function endpoint if the static host returns an HTML SPA fallback.
+ * Internal helper to call the deployed `generate-presigned-url` Supabase Edge Function directly.
+ * Avoids sending POST/DELETE to same-origin static hosting (e.g. Cloudflare Pages), which returns HTTP 405.
  */
 async function callPresignedEdgeFunction(
   queryString: string,
   init: RequestInit
 ): Promise<Response> {
-  const path = `/functions/v1/generate-presigned-url${queryString}`;
-  const directUrl = `${DIRECT_SUPABASE_URL.replace(/\/+$/, '')}${path}`;
-  const sameOriginUrl =
-    typeof window !== 'undefined' && window.location?.origin
-      ? `${window.location.origin}${path}`
-      : null;
-
-  if (sameOriginUrl) {
-    try {
-      const res = await fetch(sameOriginUrl, init);
-      const resContentType = (res.headers.get('content-type') || '').toLowerCase();
-      // If a static host rewrote /functions/v1/* to index.html (SPA fallback) or returned 404/405 for proxy,
-      // fall back to calling the deployed Supabase Edge Function directly.
-      const isSpaHtmlFallback = resContentType.includes('text/html');
-      if (!isSpaHtmlFallback && res.status !== 404) {
-        return res;
-      }
-    } catch {
-      // Fall through to direct Supabase URL
-    }
-  }
+  const endpoint = `${DIRECT_SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/generate-presigned-url${queryString}`;
 
   try {
-    return await fetch(directUrl, init);
+    return await fetch(endpoint, {
+      ...init,
+      mode: 'cors',
+    });
   } catch (err: any) {
     const baseMsg = err?.message || 'Network error';
     throw new Error(
-      `Unable to reach Edge Function (${baseMsg}). If calling from a browser directly, verify that CORS headers (Access-Control-Allow-Origin and OPTIONS preflight handling) are enabled on the Supabase "generate-presigned-url" Edge Function.`
+      `Unable to reach Edge Function (${baseMsg}). Please verify network connectivity and CORS headers on the Supabase "generate-presigned-url" Edge Function.`
     );
   }
 }
