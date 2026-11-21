@@ -7,6 +7,7 @@ const routeNames: Record<string, { title: string; subtitle: string }> = {
   '/': { title: 'Dashboard', subtitle: 'Overview & metrics' },
   '/content': { title: 'Content Management', subtitle: 'Articles, verses & resources' },
   '/content/new': { title: 'Create Content Item', subtitle: 'Compose new shloka, story, or sacred topic' },
+  '/audio': { title: 'Audio Management', subtitle: 'Standalone audio library & linked content narrations' },
   '/categories': { title: 'Categories Management', subtitle: 'Taxonomy and learning domains' },
   '/subtopics': { title: 'Subtopics Management', subtitle: 'Hierarchical learning paths and concepts' },
   '/featured': { title: "Featured & Today's Discovery", subtitle: 'Daily curation and highlighted topics' },

@@ -3,6 +3,7 @@ import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard,
   BookOpen,
+  Headphones,
   Layers,
   FolderTree,
   Sparkles,
@@ -22,6 +23,7 @@ const Sidebar: React.FC = () => {
   const navItems = [
     { name: 'Dashboard', path: '/', icon: LayoutDashboard },
     { name: 'Content', path: '/content', icon: BookOpen },
+    { name: 'Audio', path: '/audio', icon: Headphones },
     { name: 'Categories', path: '/categories', icon: Layers },
     { name: 'Subtopics', path: '/subtopics', icon: FolderTree },
     { name: 'Featured & Discovery', path: '/featured', icon: Sparkles },

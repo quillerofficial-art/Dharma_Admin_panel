@@ -58,7 +58,8 @@ export type ContentType =
   | 'scripture'
   | 'symbol'
   | 'temple'
-  | 'discovery';
+  | 'discovery'
+  | 'audio';
 export type ContentStatus = 'draft' | 'published' | 'archived';
 
 export interface ContentItem {
@@ -234,5 +235,30 @@ export interface NotificationItem {
     slug: string;
   } | null;
 }
+
+export type AudioLanguage = 'hi' | 'en' | 'mr' | 'sa';
+
+export interface ContentMediaItem {
+  id: string;
+  content_id: string;
+  media_type: string;
+  language: AudioLanguage | string;
+  media_url: string;
+  duration_seconds: number | null;
+  transcript: string | null;
+  created_at?: string;
+  content_items?: {
+    id: string;
+    type: string;
+    slug: string;
+    status: string;
+    content_translations?: Array<{
+      language: string;
+      title: string;
+      short_intro?: string | null;
+    }>;
+  } | null;
+}
+
 
 

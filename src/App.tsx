@@ -13,6 +13,7 @@ import Users from './pages/Users';
 import Notifications from './pages/Notifications';
 import Settings from './pages/Settings';
 import BulkImport from './pages/BulkImport';
+import Audio from './pages/Audio';
 import { Toaster } from 'react-hot-toast';
 
 export default function App() {
@@ -45,6 +46,7 @@ export default function App() {
             <Route path="content/edit/:id" element={<ContentForm mode="edit" />} />
 
             {/* Other Dharma Modules */}
+            <Route path="audio" element={<Audio />} />
             <Route path="categories" element={<Categories />} />
             <Route path="subtopics" element={<Subtopics />} />
             <Route path="featured" element={<Featured />} />
