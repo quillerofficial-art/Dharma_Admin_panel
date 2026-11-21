@@ -28,6 +28,8 @@ import {
   formatDuration,
   formatFileSize,
   MAX_AUDIO_SIZE_MB,
+  R2UploadError,
+  type R2UploadDiagnostics,
 } from '../lib/audioUpload';
 
 interface AudioUploadModalProps {
@@ -119,6 +121,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   const [stage, setStage] = useState<UploadStage>('idle');
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [uploadDiagnostics, setUploadDiagnostics] = useState<R2UploadDiagnostics | null>(null);
   const [recoveryState, setRecoveryState] = useState<R2RecoveryState | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
@@ -147,6 +150,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     setStage('idle');
     setUploadProgress(0);
     setErrorMessage(null);
+    setUploadDiagnostics(null);
     setRecoveryState(null);
     setIsRecovering(false);
 
@@ -215,6 +219,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   const handleFileSelect = async (file: File | null) => {
     setErrorMessage(null);
+    setUploadDiagnostics(null);
     setDurationWarning(null);
 
     if (!file) {
@@ -366,6 +371,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     if (isBusy) return;
 
     setErrorMessage(null);
+    setUploadDiagnostics(null);
 
     // 1. Validate audio file strictly BEFORE requesting presigned URL
     const validation = validateAudioFile(selectedFile);
@@ -538,12 +544,18 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       );
 
       // Step 5: Upload actual binary File directly to Cloudflare R2 via PUT
+      // Uses presigned.effectiveContentType so PUT Content-Type matches the presigned signature exactly
       setStage('uploading_r2');
       await uploadFileToR2(
         presigned.uploadUrl,
         selectedFile,
-        validation.contentType,
-        (pct) => setUploadProgress(pct)
+        presigned.effectiveContentType,
+        (pct) => setUploadProgress(pct),
+        {
+          requestedContentType: presigned.requestedContentType,
+          extraHeaders: presigned.extraHeaders,
+          inspection: presigned.inspection,
+        }
       );
 
       r2Uploaded = true;
@@ -590,6 +602,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
           } catch (rollbackErr) {
             console.warn('Could not roll back orphan standalone content_item:', rollbackErr);
           }
+        }
+        if (err instanceof R2UploadError) {
+          setUploadDiagnostics(err.diagnostics);
         }
         setErrorMessage(actualError);
         toast.error(actualError);
@@ -666,6 +681,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 onClick={() => {
                   setMode('standalone');
                   setErrorMessage(null);
+                  setUploadDiagnostics(null);
                 }}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
                   mode === 'standalone'
@@ -698,6 +714,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 onClick={() => {
                   setMode('attach');
                   setErrorMessage(null);
+                  setUploadDiagnostics(null);
                 }}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
                   mode === 'attach'
@@ -801,9 +818,105 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           {/* Error Banner */}
           {errorMessage && !recoveryState && (
-            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">{errorMessage}</span>
+            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span className="leading-relaxed break-words">{errorMessage}</span>
+              </div>
+
+              {uploadDiagnostics && (
+                <div className="bg-white/90 border border-red-200/80 rounded-lg p-3 space-y-2 text-[11px] text-neutral-700">
+                  <div className="flex items-center justify-between gap-2 border-b border-red-100 pb-1.5">
+                    <span className="font-semibold text-red-900">
+                      R2 Upload Diagnostics (HTTP {uploadDiagnostics.httpStatus}
+                      {uploadDiagnostics.s3ErrorCode ? ` • ${uploadDiagnostics.s3ErrorCode}` : ''})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyToClipboard(
+                          JSON.stringify(uploadDiagnostics, null, 2),
+                          'R2 diagnostics'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium text-neutral-600 hover:text-neutral-900 bg-neutral-100 hover:bg-neutral-200/80 rounded cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+
+                  {uploadDiagnostics.detectedIssues.length > 0 && (
+                    <div className="bg-amber-50 border border-amber-200 rounded p-2 text-amber-950 space-y-1">
+                      <p className="font-semibold text-[10px] uppercase tracking-wide text-amber-800">
+                        Detected Presigned URL / Request Issue
+                      </p>
+                      {uploadDiagnostics.detectedIssues.map((issue, idx) => (
+                        <p key={idx} className="leading-relaxed">
+                          {issue}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono text-[10px]">
+                    <div className="truncate" title={uploadDiagnostics.targetUrl}>
+                      <span className="text-neutral-500">Target: </span>
+                      <span className="text-neutral-900">
+                        {uploadDiagnostics.method} {uploadDiagnostics.targetHost}
+                      </span>
+                    </div>
+                    <div className="truncate" title={uploadDiagnostics.pageOrigin}>
+                      <span className="text-neutral-500">Origin: </span>
+                      <span className="text-neutral-900">{uploadDiagnostics.pageOrigin}</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">Presign Content-Type: </span>
+                      <span className="text-neutral-900">
+                        {uploadDiagnostics.requestedContentType}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">PUT Content-Type: </span>
+                      <span className="text-neutral-900">
+                        {uploadDiagnostics.putContentType}{' '}
+                        ({uploadDiagnostics.contentTypeMatched ? 'exact match' : 'differs'})
+                      </span>
+                    </div>
+                    <div className="sm:col-span-2 break-all">
+                      <span className="text-neutral-500">X-Amz-SignedHeaders: </span>
+                      <span className="text-neutral-900">
+                        {uploadDiagnostics.signedHeaders.length > 0
+                          ? uploadDiagnostics.signedHeaders.join('; ')
+                          : '(none in URL)'}
+                      </span>
+                    </div>
+                    {uploadDiagnostics.checksumParams.length > 0 && (
+                      <div className="sm:col-span-2 break-all">
+                        <span className="text-neutral-500">Checksum Params: </span>
+                        <span className="text-neutral-900">
+                          {uploadDiagnostics.checksumParams.join(', ')}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {uploadDiagnostics.responseBody && (
+                    <div className="pt-1 border-t border-neutral-100">
+                      <span className="text-[10px] font-semibold text-neutral-500 block mb-0.5">
+                        Response Body (HTTP {uploadDiagnostics.httpStatus}
+                        {uploadDiagnostics.httpStatusText
+                          ? ` — ${uploadDiagnostics.httpStatusText}`
+                          : ''}
+                        ):
+                      </span>
+                      <pre className="text-[10px] font-mono bg-neutral-50 border border-neutral-200 rounded p-2 whitespace-pre-wrap break-all max-h-28 overflow-y-auto text-neutral-800">
+                        {uploadDiagnostics.responseBody}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
