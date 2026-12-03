@@ -16,16 +16,18 @@ import {
   FileText,
   X,
   RotateCcw,
+  Pencil,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import { ContentMediaItem } from '../types';
 import { AudioUploadModal } from '../components/AudioUploadModal';
 import {
-  deleteR2ObjectByUrl,
+  deleteR2FilesByUrls,
   extractR2ObjectKey,
   formatDuration,
-} from '../lib/audioUpload';
+  MAX_MEDIA_SIZE_MB,
+} from '../lib/mediaUpload';
 import { cn } from '../lib/utils';
 
 const LANGUAGE_LABELS: Record<string, string> = {
@@ -53,8 +55,9 @@ const Audio: React.FC = () => {
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<'all' | 'standalone' | 'linked'>('all');
 
-  // Upload modal
+  // Upload / Edit modal
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<ContentMediaItem | null>(null);
 
   // Copy state
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -89,6 +92,7 @@ const Audio: React.FC = () => {
           media_type,
           language,
           media_url,
+          thumbnail_url,
           duration_seconds,
           transcript,
           created_at,
@@ -243,6 +247,21 @@ const Audio: React.FC = () => {
     activeAudioRef.current = current;
   };
 
+  const openCreateModal = () => {
+    setEditingItem(null);
+    setIsUploadModalOpen(true);
+  };
+
+  const openEditModal = (item: ContentMediaItem) => {
+    setEditingItem(item);
+    setIsUploadModalOpen(true);
+  };
+
+  const closeUploadModal = () => {
+    setIsUploadModalOpen(false);
+    setEditingItem(null);
+  };
+
   const openDeleteModal = (item: ContentMediaItem) => {
     setDeleteTarget(item);
     setDeleteError(null);
@@ -263,17 +282,16 @@ const Audio: React.FC = () => {
     setDeleteError(null);
 
     try {
-      // Pause playback if user is deleting an active track
       if (activeAudioRef.current) {
         activeAudioRef.current.pause();
       }
 
-      // STEP 1: Delete the object from Cloudflare R2 first.
-      // Never silently delete the database record if R2 deletion fails.
+      // STEP 1: Delete old R2 file(s) through Worker DELETE API first.
+      // Never delete the database record if R2 deletion fails.
       setDeleteStep('r2');
-      await deleteR2ObjectByUrl(deleteTarget.media_url);
+      await deleteR2FilesByUrls([deleteTarget.media_url]);
 
-      // STEP 2: Only after R2 object deletion succeeds, delete the content_media row.
+      // STEP 2: Only after Worker confirms R2 deletion success, delete the content_media row.
       setDeleteStep('db');
       const { error: mediaDeleteError } = await supabase
         .from('content_media')
@@ -286,9 +304,7 @@ const Audio: React.FC = () => {
         );
       }
 
-      // STEP 3: If this was a standalone audio item (content_items.type === 'audio'),
-      // clean up the parent standalone content_items row only if no other media rows remain.
-      // Never touch content_items for linked/attached audio.
+      // STEP 3: If standalone audio item, clean up parent content_items row if no media remains.
       if (isStandaloneItem(deleteTarget) && deleteTarget.content_id) {
         try {
           const { count, error: countError } = await supabase
@@ -366,7 +382,7 @@ const Audio: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setIsUploadModalOpen(true)}
+            onClick={openCreateModal}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 rounded-lg shadow-xs transition-colors cursor-pointer"
           >
             <UploadCloud className="w-4 h-4" />
@@ -528,7 +544,7 @@ const Audio: React.FC = () => {
             )}
           </div>
           <span className="text-[11px] text-neutral-400 hidden sm:inline">
-            Max 20 MB · MP3, WAV, M4A
+            Max {MAX_MEDIA_SIZE_MB} MB · MP3, WAV, M4A
           </span>
         </div>
 
@@ -542,7 +558,7 @@ const Audio: React.FC = () => {
                 <th className="py-3 px-4 w-24">Duration</th>
                 <th className="py-3 px-4 min-w-[230px]">Audio Preview</th>
                 <th className="py-3 px-4 min-w-[170px]">Public URL</th>
-                <th className="py-3 px-4 w-20 text-right">Actions</th>
+                <th className="py-3 px-4 w-24 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-100 text-xs">
@@ -570,7 +586,7 @@ const Audio: React.FC = () => {
                       <div className="h-6 bg-neutral-100 rounded w-28" />
                     </td>
                     <td className="py-3.5 px-4 text-right">
-                      <div className="h-7 w-7 bg-neutral-100 rounded ml-auto" />
+                      <div className="h-7 w-14 bg-neutral-100 rounded ml-auto" />
                     </td>
                   </tr>
                 ))
@@ -603,7 +619,7 @@ const Audio: React.FC = () => {
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setIsUploadModalOpen(true)}
+                          onClick={openCreateModal}
                           className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 rounded-lg transition-colors cursor-pointer"
                         >
                           <UploadCloud className="w-3.5 h-3.5" />
@@ -778,16 +794,26 @@ const Audio: React.FC = () => {
                         )}
                       </td>
 
-                      {/* Delete Action */}
+                      {/* Edit & Delete Actions */}
                       <td className="py-3.5 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => openDeleteModal(item)}
-                          title="Delete audio from R2 and database"
-                          className="inline-flex items-center justify-center p-2 text-neutral-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(item)}
+                            title="Edit audio details or replace audio file"
+                            className="inline-flex items-center justify-center p-2 text-neutral-500 hover:text-orange-600 hover:bg-orange-50 rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openDeleteModal(item)}
+                            title="Delete audio from R2 and database"
+                            className="inline-flex items-center justify-center p-2 text-neutral-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -798,10 +824,11 @@ const Audio: React.FC = () => {
         </div>
       </div>
 
-      {/* Upload Audio Modal */}
+      {/* Upload / Edit Audio Modal */}
       <AudioUploadModal
         isOpen={isUploadModalOpen}
-        onClose={() => setIsUploadModalOpen(false)}
+        editItem={editingItem}
+        onClose={closeUploadModal}
         onSuccess={() => {
           fetchAudioMedia(true);
         }}

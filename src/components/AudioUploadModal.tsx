@@ -15,24 +15,27 @@ import {
   Globe,
   FileText,
   CheckCircle2,
+  Pencil,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
-import { AudioLanguage } from '../types';
+import { AudioLanguage, ContentMediaItem } from '../types';
 import {
   validateAudioFile,
   extractAudioDuration,
+  extractR2ObjectKey,
   uploadAudioViaWorker,
-  deleteR2ObjectByKey,
+  deleteR2FilesByUrls,
   formatDuration,
   formatFileSize,
-  MAX_AUDIO_SIZE_MB,
-} from '../lib/audioUpload';
+  MAX_MEDIA_SIZE_MB,
+} from '../lib/mediaUpload';
 
 interface AudioUploadModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: () => void;
+  editItem?: ContentMediaItem | null;
 }
 
 interface SelectableContentItem {
@@ -53,6 +56,7 @@ type UploadStage =
   | 'validating'
   | 'creating_content'
   | 'uploading_r2'
+  | 'deleting_old_r2'
   | 'saving_media';
 
 interface R2RecoveryState {
@@ -84,8 +88,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   isOpen,
   onClose,
   onSuccess,
+  editItem = null,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const isEditMode = Boolean(editItem);
 
   // Mode
   const [mode, setMode] = useState<UploadMode>('standalone');
@@ -122,27 +128,17 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   const isBusy = stage !== 'idle' || isRecovering;
 
-  // Reset modal when opened
+  // Reset or populate modal when opened
   useEffect(() => {
     if (!isOpen) {
       return;
     }
 
-    setMode('standalone');
     setSelectedFile(null);
     setValidatedMimeType('');
-    setLanguage('hi');
-    setDurationSeconds('');
     setIsExtractingDuration(false);
     setDurationWarning(null);
-    setTranscript('');
-    setTitleHi('');
-    setTitleEn('');
-    setTitleMr('');
-    setSlug('');
-    setAutoSlug(true);
     setContentSearch('');
-    setSelectedContentId('');
     setIsContentDropdownOpen(false);
     setStage('idle');
     setUploadProgress(0);
@@ -153,11 +149,42 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, [isOpen]);
 
-  // Load existing content items for Attach mode
+    if (editItem) {
+      const standalone = editItem.content_items?.type === 'audio';
+      setMode(standalone ? 'standalone' : 'attach');
+      setLanguage((editItem.language as AudioLanguage) || 'hi');
+      setDurationSeconds(
+        editItem.duration_seconds !== null && editItem.duration_seconds !== undefined
+          ? String(editItem.duration_seconds)
+          : ''
+      );
+      setTranscript(editItem.transcript || '');
+      setSelectedContentId(editItem.content_id || '');
+
+      const translations = editItem.content_items?.content_translations || [];
+      setTitleHi(translations.find((t) => t.language === 'hi')?.title || '');
+      setTitleEn(translations.find((t) => t.language === 'en')?.title || '');
+      setTitleMr(translations.find((t) => t.language === 'mr')?.title || '');
+      setSlug(editItem.content_items?.slug || '');
+      setAutoSlug(false);
+    } else {
+      setMode('standalone');
+      setLanguage('hi');
+      setDurationSeconds('');
+      setTranscript('');
+      setTitleHi('');
+      setTitleEn('');
+      setTitleMr('');
+      setSlug('');
+      setAutoSlug(true);
+      setSelectedContentId('');
+    }
+  }, [isOpen, editItem]);
+
+  // Load existing content items for Attach mode (in Create mode)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || isEditMode) return;
 
     const loadContents = async () => {
       try {
@@ -209,7 +236,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     };
 
     loadContents();
-  }, [isOpen]);
+  }, [isOpen, isEditMode]);
 
   if (!isOpen) return null;
 
@@ -220,16 +247,19 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     if (!file) {
       setSelectedFile(null);
       setValidatedMimeType('');
-      setDurationSeconds('');
+      if (!isEditMode) {
+        setDurationSeconds('');
+      }
       return;
     }
 
-    // Immediate validation before uploading
     const validation = validateAudioFile(file);
     if (!validation.valid) {
       setSelectedFile(null);
       setValidatedMimeType('');
-      setDurationSeconds('');
+      if (!isEditMode) {
+        setDurationSeconds('');
+      }
       setErrorMessage(validation.error || 'Unsupported audio file.');
       toast.error(validation.error || 'Unsupported audio file.');
       if (fileInputRef.current) {
@@ -242,13 +272,11 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     setSelectedFile(file);
     setValidatedMimeType(mimeType);
 
-    // Auto-populate slug from file name if standalone and slug is still empty
-    if (autoSlug && !slug && !titleEn.trim()) {
+    if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
       const generated = generateSlug(file.name);
       if (generated) setSlug(generated);
     }
 
-    // Extract duration automatically from audio metadata
     setIsExtractingDuration(true);
     try {
       const secs = await extractAudioDuration(file);
@@ -265,7 +293,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   const handleTitleEnChange = (val: string) => {
     setTitleEn(val);
-    if (autoSlug) {
+    if (!isEditMode && autoSlug) {
       const generated = generateSlug(val);
       if (generated) {
         setSlug(generated);
@@ -303,6 +331,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         media_type: 'audio',
         language,
         media_url: publicUrl,
+        thumbnail_url: null,
         duration_seconds: parsedDuration,
         transcript: transcript.trim() || null,
       },
@@ -313,7 +342,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
   };
 
-  // Recovery action: retry DB insert without re-uploading to R2
   const handleRetryDatabaseSave = async () => {
     if (!recoveryState || isBusy) return;
 
@@ -337,7 +365,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
   };
 
-  // Recovery action: clean up the uploaded R2 object (and orphan standalone content_item if applicable)
   const handleCleanupUploadedR2 = async () => {
     if (!recoveryState || isBusy) return;
 
@@ -345,7 +372,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       setIsRecovering(true);
       setErrorMessage(null);
 
-      await deleteR2ObjectByKey(recoveryState.objectKey);
+      await deleteR2FilesByUrls([recoveryState.publicUrl]);
 
       if (recoveryState.mode === 'standalone' && recoveryState.contentId) {
         await supabase.from('content_items').delete().eq('id', recoveryState.contentId);
@@ -362,13 +389,240 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
   };
 
+  const saveStandaloneTranslations = async (targetContentId: string) => {
+    const translationRows: Array<{
+      content_id: string;
+      language: 'hi' | 'en' | 'mr';
+      title: string;
+      short_intro: null;
+      body: null;
+    }> = [];
+
+    if (titleHi.trim()) {
+      translationRows.push({
+        content_id: targetContentId,
+        language: 'hi',
+        title: titleHi.trim(),
+        short_intro: null,
+        body: null,
+      });
+    }
+    if (titleEn.trim()) {
+      translationRows.push({
+        content_id: targetContentId,
+        language: 'en',
+        title: titleEn.trim(),
+        short_intro: null,
+        body: null,
+      });
+    }
+    if (titleMr.trim()) {
+      translationRows.push({
+        content_id: targetContentId,
+        language: 'mr',
+        title: titleMr.trim(),
+        short_intro: null,
+        body: null,
+      });
+    }
+
+    if (isEditMode) {
+      const { error: delErr } = await supabase
+        .from('content_translations')
+        .delete()
+        .eq('content_id', targetContentId);
+      if (delErr) {
+        throw new Error(`Failed to update audio translations: ${delErr.message}`);
+      }
+    }
+
+    if (translationRows.length > 0) {
+      const { error: transErr } = await supabase
+        .from('content_translations')
+        .insert(translationRows);
+
+      if (transErr) {
+        throw new Error(`Failed to save audio translations: ${transErr.message}`);
+      }
+    }
+  };
+
+  const handleEditSubmit = async () => {
+    if (!editItem) return;
+
+    const parsedDuration =
+      durationSeconds.trim() !== '' ? Number(durationSeconds) : null;
+    if (
+      parsedDuration !== null &&
+      (!Number.isFinite(parsedDuration) || parsedDuration < 0)
+    ) {
+      setErrorMessage('Duration in seconds must be a valid non-negative number.');
+      return;
+    }
+
+    const isStandalone = editItem.content_items?.type === 'audio';
+
+    if (isStandalone) {
+      const hasAnyTitle =
+        titleHi.trim().length > 0 ||
+        titleEn.trim().length > 0 ||
+        titleMr.trim().length > 0;
+
+      if (!hasAnyTitle) {
+        setErrorMessage(
+          'Please enter a title in at least one language (Hindi, English, or Marathi).'
+        );
+        return;
+      }
+
+      const cleanSlug = slug.trim().toLowerCase();
+      if (!cleanSlug) {
+        setErrorMessage('Please enter a unique slug for this standalone audio.');
+        return;
+      }
+
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(cleanSlug)) {
+        setErrorMessage(
+          'Slug must contain only lowercase letters, numbers, and hyphens.'
+        );
+        return;
+      }
+    }
+
+    if (selectedFile) {
+      const validation = validateAudioFile(selectedFile);
+      if (!validation.valid) {
+        const msg = validation.error || 'Please select a valid MP3, WAV, or M4A audio file.';
+        setErrorMessage(msg);
+        toast.error(msg);
+        return;
+      }
+    }
+
+    let newlyUploadedUrl = '';
+
+    try {
+      setStage('validating');
+      setUploadProgress(0);
+
+      // Check slug uniqueness if standalone slug changed
+      if (isStandalone && editItem.content_id) {
+        const cleanSlug = slug.trim().toLowerCase();
+        if (cleanSlug !== editItem.content_items?.slug) {
+          const { data: existingSlugRow, error: slugCheckErr } = await supabase
+            .from('content_items')
+            .select('id')
+            .eq('slug', cleanSlug)
+            .neq('id', editItem.content_id)
+            .maybeSingle();
+
+          if (slugCheckErr) {
+            throw new Error(`Failed to verify slug uniqueness: ${slugCheckErr.message}`);
+          }
+          if (existingSlugRow) {
+            throw new Error(`The slug "${cleanSlug}" is already in use.`);
+          }
+        }
+      }
+
+      let finalMediaUrl = editItem.media_url;
+
+      // Replacement sequence per API contract:
+      // 1. Upload new file
+      // 2. Delete old R2 file(s)
+      // 3. Update Supabase record with new URLs
+      // If DB update fails, clean up newly uploaded files.
+      if (selectedFile) {
+        setStage('uploading_r2');
+        const uploadResult = await uploadAudioViaWorker(
+          selectedFile,
+          (pct) => setUploadProgress(pct)
+        );
+        newlyUploadedUrl = uploadResult.publicUrl;
+        finalMediaUrl = uploadResult.publicUrl;
+
+        if (editItem.media_url && editItem.media_url !== newlyUploadedUrl) {
+          setStage('deleting_old_r2');
+          await deleteR2FilesByUrls([editItem.media_url]);
+        }
+      }
+
+      setStage('saving_media');
+
+      if (isStandalone && editItem.content_id) {
+        const cleanSlug = slug.trim().toLowerCase();
+        if (cleanSlug !== editItem.content_items?.slug) {
+          const { error: slugUpdateErr } = await supabase
+            .from('content_items')
+            .update({ slug: cleanSlug, updated_at: new Date().toISOString() })
+            .eq('id', editItem.content_id);
+          if (slugUpdateErr) {
+            throw new Error(`Failed to update slug: ${slugUpdateErr.message}`);
+          }
+        }
+        await saveStandaloneTranslations(editItem.content_id);
+      }
+
+      const finalDuration =
+        parsedDuration !== null ? Math.max(0, Math.round(parsedDuration)) : null;
+
+      const { error: updateErr } = await supabase
+        .from('content_media')
+        .update({
+          language,
+          media_url: finalMediaUrl,
+          duration_seconds: finalDuration,
+          transcript: transcript.trim() || null,
+        })
+        .eq('id', editItem.id);
+
+      if (updateErr) {
+        throw new Error(`Failed to update audio record: ${updateErr.message}`);
+      }
+
+      toast.success(
+        selectedFile
+          ? 'Audio file replaced and metadata updated!'
+          : 'Audio details updated successfully!'
+      );
+      onSuccess();
+      onClose();
+    } catch (err: any) {
+      console.error('Audio update failed:', err);
+      const actualError = err?.message || 'Failed to update audio.';
+
+      if (newlyUploadedUrl) {
+        try {
+          await deleteR2FilesByUrls([newlyUploadedUrl]);
+          toast.error(`${actualError} Newly uploaded R2 file was cleaned up.`);
+        } catch (cleanupErr: any) {
+          console.error('Failed to clean up newly uploaded R2 file:', cleanupErr);
+          toast.error(
+            `${actualError} Also failed to clean up new R2 file (${cleanupErr?.message || 'error'}).`
+          );
+        }
+      } else {
+        toast.error(actualError);
+      }
+
+      setErrorMessage(actualError);
+    } finally {
+      setStage('idle');
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isBusy) return;
 
     setErrorMessage(null);
 
-    // 1. Validate audio file strictly BEFORE uploading
+    if (isEditMode) {
+      await handleEditSubmit();
+      return;
+    }
+
+    // Create Mode: Validate audio file strictly BEFORE uploading
     const validation = validateAudioFile(selectedFile);
     if (!validation.valid || !selectedFile || !validation.contentType) {
       const msg = validation.error || 'Please select a valid MP3, WAV, or M4A audio file.';
@@ -433,7 +687,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       if (mode === 'standalone') {
         const cleanSlug = slug.trim().toLowerCase();
 
-        // Check slug uniqueness before creating records or uploading
         const { data: existingSlugRow, error: slugCheckErr } = await supabase
           .from('content_items')
           .select('id')
@@ -450,7 +703,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
           );
         }
 
-        // Step 2 (Standalone): Create content_items record with type = 'audio', unique slug, status = 'published'
         setStage('creating_content');
         const { data: insertedContent, error: contentInsertErr } = await supabase
           .from('content_items')
@@ -483,55 +735,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         createdStandaloneContentId = insertedContent.id;
         targetContentId = insertedContent.id;
 
-        // Step 3 (Standalone): Insert provided language translations into content_translations
-        const translationRows: Array<{
-          content_id: string;
-          language: 'hi' | 'en' | 'mr';
-          title: string;
-          short_intro: null;
-          body: null;
-        }> = [];
-
-        if (titleHi.trim()) {
-          translationRows.push({
-            content_id: targetContentId,
-            language: 'hi',
-            title: titleHi.trim(),
-            short_intro: null,
-            body: null,
-          });
-        }
-        if (titleEn.trim()) {
-          translationRows.push({
-            content_id: targetContentId,
-            language: 'en',
-            title: titleEn.trim(),
-            short_intro: null,
-            body: null,
-          });
-        }
-        if (titleMr.trim()) {
-          translationRows.push({
-            content_id: targetContentId,
-            language: 'mr',
-            title: titleMr.trim(),
-            short_intro: null,
-            body: null,
-          });
-        }
-
-        if (translationRows.length > 0) {
-          const { error: transErr } = await supabase
-            .from('content_translations')
-            .insert(translationRows);
-
-          if (transErr) {
-            throw new Error(`Failed to save audio translations: ${transErr.message}`);
-          }
-        }
+        await saveStandaloneTranslations(targetContentId);
       }
 
-      // Step 4: Upload audio file via Cloudflare Worker API (FormData with file & fileName)
+      // Upload audio file via Cloudflare Worker API (file, fileName, mediaType = 'audio')
       setStage('uploading_r2');
       const uploadResult = await uploadAudioViaWorker(
         selectedFile,
@@ -542,7 +749,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       uploadedPublicUrl = uploadResult.publicUrl;
       uploadedObjectKey = uploadResult.objectKey;
 
-      // Step 5: Insert uploaded audio metadata into content_media
+      // Insert uploaded audio metadata into content_media
       setStage('saving_media');
       await insertContentMediaRecord(targetContentId, uploadResult.publicUrl);
 
@@ -558,7 +765,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       const actualError = err?.message || 'Audio upload failed.';
 
       if (r2Uploaded && uploadedPublicUrl) {
-        // Upload succeeded, but content_media DB insertion failed -> retain URL & object key for recovery
         const targetId = createdStandaloneContentId || selectedContentId;
         setRecoveryState({
           publicUrl: uploadedPublicUrl,
@@ -572,7 +778,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         );
         toast.error('Audio upload succeeded, but saving to database failed.');
       } else {
-        // Roll back newly created standalone content_items row if upload never completed
         if (createdStandaloneContentId) {
           try {
             await supabase
@@ -599,6 +804,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         return 'Creating audio content item & translations...';
       case 'uploading_r2':
         return `Uploading audio to Cloudflare Worker (${uploadProgress}%)...`;
+      case 'deleting_old_r2':
+        return 'Removing replaced audio file from Cloudflare R2...';
       case 'saving_media':
         return 'Saving audio record to content_media...';
       default:
@@ -615,6 +822,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
   };
 
+  const isStandaloneEdit = isEditMode && editItem?.content_items?.type === 'audio';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-900/50 backdrop-blur-xs animate-in fade-in duration-150 overflow-y-auto">
       <div className="bg-white rounded-2xl max-w-2xl w-full border border-neutral-200 shadow-xl overflow-hidden my-auto max-h-[92vh] flex flex-col">
@@ -622,12 +831,16 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         <div className="px-6 py-4 border-b border-neutral-200/80 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-orange-50 text-orange-600 flex items-center justify-center border border-orange-200">
-              <Headphones className="w-4 h-4" />
+              {isEditMode ? <Pencil className="w-4 h-4" /> : <Headphones className="w-4 h-4" />}
             </div>
             <div>
-              <h2 className="text-base font-bold text-neutral-900">Upload Audio</h2>
+              <h2 className="text-base font-bold text-neutral-900">
+                {isEditMode ? 'Edit Audio' : 'Upload Audio'}
+              </h2>
               <p className="text-xs text-neutral-500">
-                Direct Cloudflare R2 upload via authenticated presigned URL
+                {isEditMode
+                  ? 'Update metadata, translations, or replace the Cloudflare R2 audio file'
+                  : 'Upload standalone audio or attach to existing content via Cloudflare R2'}
               </p>
             </div>
           </div>
@@ -644,79 +857,104 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
         {/* Modal Body */}
         <form onSubmit={handleSubmit} className="p-6 space-y-5 overflow-y-auto flex-1">
-          {/* Mode Switcher */}
-          <div>
-            <label className="block text-xs font-semibold text-neutral-700 mb-2">
-              Upload Mode
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={isBusy || !!recoveryState}
-                onClick={() => {
-                  setMode('standalone');
-                  setErrorMessage(null);
-                }}
-                className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
-                  mode === 'standalone'
-                    ? 'bg-orange-50/80 border-orange-300 ring-1 ring-orange-500/20'
-                    : 'bg-white border-neutral-200 hover:bg-neutral-50'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <Headphones
-                    className={`w-4 h-4 ${
-                      mode === 'standalone' ? 'text-orange-600' : 'text-neutral-400'
-                    }`}
-                  />
-                  <span
-                    className={`text-xs font-semibold ${
-                      mode === 'standalone' ? 'text-orange-900' : 'text-neutral-800'
-                    }`}
-                  >
-                    Standalone Audio
-                  </span>
-                </div>
-                <p className="text-[11px] text-neutral-500 mt-1">
-                  Create a new audio content item with trilingual titles & slug
-                </p>
-              </button>
+          {/* Mode Switcher (Create mode only) */}
+          {!isEditMode ? (
+            <div>
+              <label className="block text-xs font-semibold text-neutral-700 mb-2">
+                Upload Mode
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={isBusy || !!recoveryState}
+                  onClick={() => {
+                    setMode('standalone');
+                    setErrorMessage(null);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
+                    mode === 'standalone'
+                      ? 'bg-orange-50/80 border-orange-300 ring-1 ring-orange-500/20'
+                      : 'bg-white border-neutral-200 hover:bg-neutral-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Headphones
+                      className={`w-4 h-4 ${
+                        mode === 'standalone' ? 'text-orange-600' : 'text-neutral-400'
+                      }`}
+                    />
+                    <span
+                      className={`text-xs font-semibold ${
+                        mode === 'standalone' ? 'text-orange-900' : 'text-neutral-800'
+                      }`}
+                    >
+                      Standalone Audio
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    Create a new audio content item with trilingual titles & slug
+                  </p>
+                </button>
 
-              <button
-                type="button"
-                disabled={isBusy || !!recoveryState}
-                onClick={() => {
-                  setMode('attach');
-                  setErrorMessage(null);
-                }}
-                className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
-                  mode === 'attach'
-                    ? 'bg-orange-50/80 border-orange-300 ring-1 ring-orange-500/20'
-                    : 'bg-white border-neutral-200 hover:bg-neutral-50'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <Link2
-                    className={`w-4 h-4 ${
-                      mode === 'attach' ? 'text-orange-600' : 'text-neutral-400'
-                    }`}
-                  />
-                  <span
-                    className={`text-xs font-semibold ${
-                      mode === 'attach' ? 'text-orange-900' : 'text-neutral-800'
-                    }`}
-                  >
-                    Attach to Existing Content
-                  </span>
-                </div>
-                <p className="text-[11px] text-neutral-500 mt-1">
-                  Link audio narration to an existing shloka, story, or topic
-                </p>
-              </button>
+                <button
+                  type="button"
+                  disabled={isBusy || !!recoveryState}
+                  onClick={() => {
+                    setMode('attach');
+                    setErrorMessage(null);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
+                    mode === 'attach'
+                      ? 'bg-orange-50/80 border-orange-300 ring-1 ring-orange-500/20'
+                      : 'bg-white border-neutral-200 hover:bg-neutral-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Link2
+                      className={`w-4 h-4 ${
+                        mode === 'attach' ? 'text-orange-600' : 'text-neutral-400'
+                      }`}
+                    />
+                    <span
+                      className={`text-xs font-semibold ${
+                        mode === 'attach' ? 'text-orange-900' : 'text-neutral-800'
+                      }`}
+                    >
+                      Attach to Existing Content
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    Link audio narration to an existing shloka, story, or topic
+                  </p>
+                </button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200/80 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {isStandaloneEdit ? (
+                  <Headphones className="w-4 h-4 text-orange-600 shrink-0" />
+                ) : (
+                  <Link2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <span className="text-xs font-semibold text-neutral-900 block truncate">
+                    {isStandaloneEdit
+                      ? 'Standalone Audio Item'
+                      : `Attached to ${editItem?.content_items?.type || 'Content'}`}
+                  </span>
+                  <span className="text-[11px] font-mono text-neutral-500 block truncate">
+                    /{editItem?.content_items?.slug || editItem?.content_id}
+                  </span>
+                </div>
+              </div>
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-white border border-neutral-200 text-neutral-600 uppercase shrink-0">
+                Editing
+              </span>
+            </div>
+          )}
 
-          {/* Recovery Panel (shown if R2 upload succeeded but DB insert failed) */}
+          {/* Recovery Panel */}
           {recoveryState && (
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 space-y-3">
               <div className="flex items-start gap-2.5">
@@ -797,8 +1035,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
             </div>
           )}
 
-          {/* Mode 2: Searchable Existing Content Selector */}
-          {mode === 'attach' && (
+          {/* Searchable Existing Content Selector (Create + Attach mode) */}
+          {!isEditMode && mode === 'attach' && (
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-neutral-700">
                 Select Existing Content Item <span className="text-red-500">*</span>
@@ -821,7 +1059,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   />
                 </div>
 
-                {/* Selected Content Chip */}
                 {selectedContentObj && (
                   <div className="mt-2 p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200 flex items-center justify-between gap-2">
                     <div className="min-w-0">
@@ -846,7 +1083,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   </div>
                 )}
 
-                {/* Dropdown List */}
                 {isContentDropdownOpen && !selectedContentObj && (
                   <div className="mt-1.5 max-h-52 overflow-y-auto bg-white border border-neutral-200 rounded-xl shadow-md divide-y divide-neutral-100">
                     {loadingContents ? (
@@ -856,7 +1092,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                       </div>
                     ) : filteredContents.length === 0 ? (
                       <div className="p-4 text-center text-xs text-neutral-400">
-                        No content items matching "{contentSearch}".
+                        No content items matching &quot;{contentSearch}&quot;.
                       </div>
                     ) : (
                       filteredContents.slice(0, 50).map((item) => (
@@ -896,10 +1132,32 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
             </div>
           )}
 
+          {/* Current Audio Preview in Edit Mode */}
+          {isEditMode && editItem?.media_url && (
+            <div className="p-3.5 rounded-xl bg-neutral-50 border border-neutral-200/80 space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-neutral-700">Current Audio Track</span>
+                <span className="font-mono text-neutral-400 truncate max-w-[260px]">
+                  {extractR2ObjectKey(editItem.media_url) || editItem.media_url}
+                </span>
+              </div>
+              <audio controls preload="none" src={editItem.media_url} className="w-full h-9" />
+            </div>
+          )}
+
           {/* Audio File Picker */}
           <div className="space-y-1.5">
             <label className="block text-xs font-semibold text-neutral-700">
-              Audio File <span className="text-red-500">*</span>
+              {isEditMode ? (
+                <span>
+                  Replace Audio File{' '}
+                  <span className="text-neutral-400 font-normal">(Optional)</span>
+                </span>
+              ) : (
+                <span>
+                  Audio File <span className="text-red-500">*</span>
+                </span>
+              )}
             </label>
 
             <input
@@ -915,16 +1173,18 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
             {!selectedFile ? (
               <label
                 htmlFor="dharma-audio-file-input"
-                className={`block rounded-xl border-2 border-dashed border-neutral-300 hover:border-orange-400 bg-neutral-50/50 hover:bg-orange-50/20 p-6 text-center transition-all ${
+                className={`block rounded-xl border-2 border-dashed border-neutral-300 hover:border-orange-400 bg-neutral-50/50 hover:bg-orange-50/20 p-5 text-center transition-all ${
                   isBusy || recoveryState ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                 }`}
               >
-                <UploadCloud className="w-7 h-7 text-orange-600 mx-auto mb-2" />
+                <UploadCloud className="w-6 h-6 text-orange-600 mx-auto mb-1.5" />
                 <span className="text-xs font-semibold text-neutral-800 block">
-                  Click to choose an audio file
+                  {isEditMode
+                    ? 'Click to select a new audio file (replaces current file in R2)'
+                    : 'Click to choose an audio file'}
                 </span>
                 <span className="text-[11px] text-neutral-500 block mt-1">
-                  Supported formats: MP3, WAV, M4A • Maximum size: {MAX_AUDIO_SIZE_MB} MB
+                  Supported formats: MP3, WAV, M4A • Maximum size: {MAX_MEDIA_SIZE_MB} MB
                 </span>
               </label>
             ) : (
@@ -966,8 +1226,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
             )}
           </div>
 
-          {/* Mode 1: Standalone Audio Title & Slug Fields */}
-          {mode === 'standalone' && (
+          {/* Standalone Audio Title & Slug Fields */}
+          {((!isEditMode && mode === 'standalone') || isStandaloneEdit) && (
             <div className="space-y-4 p-4 rounded-xl bg-neutral-50/70 border border-neutral-200/80">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-neutral-800">
@@ -1054,9 +1314,13 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   placeholder="gayatri-mantra-recitation"
                   className="w-full px-3 py-2 text-xs font-mono bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
                 />
-                <p className="text-[10px] text-neutral-400 mt-1">
-                  Created as <code className="font-mono">type = &quot;audio&quot;</code> with <code className="font-mono">status = &quot;published&quot;</code> in <code className="font-mono">content_items</code>.
-                </p>
+                {!isEditMode && (
+                  <p className="text-[10px] text-neutral-400 mt-1">
+                    Created as <code className="font-mono">type = &quot;audio&quot;</code> with{' '}
+                    <code className="font-mono">status = &quot;published&quot;</code> in{' '}
+                    <code className="font-mono">content_items</code>.
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -1151,6 +1415,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                     width:
                       stage === 'uploading_r2'
                         ? `${uploadProgress}%`
+                        : stage === 'deleting_old_r2'
+                        ? '85%'
                         : stage === 'saving_media'
                         ? '95%'
                         : stage === 'creating_content'
@@ -1176,19 +1442,23 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
             {!recoveryState && (
               <button
                 type="submit"
-                disabled={isBusy || !selectedFile}
+                disabled={isBusy || (!isEditMode && !selectedFile)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 active:bg-orange-800 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {isBusy ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Uploading...</span>
+                    <span>{isEditMode ? 'Saving...' : 'Uploading...'}</span>
                   </>
                 ) : (
                   <>
                     <Check className="w-3.5 h-3.5" />
                     <span>
-                      {mode === 'standalone'
+                      {isEditMode
+                        ? selectedFile
+                          ? 'Replace & Save Changes'
+                          : 'Save Changes'
+                        : mode === 'standalone'
                         ? 'Upload Standalone Audio'
                         : 'Upload & Attach Audio'}
                     </span>

@@ -59,7 +59,8 @@ export type ContentType =
   | 'symbol'
   | 'temple'
   | 'discovery'
-  | 'audio';
+  | 'audio'
+  | 'video';
 export type ContentStatus = 'draft' | 'published' | 'archived';
 
 export interface ContentItem {
@@ -244,6 +245,7 @@ export interface ContentMediaItem {
   media_type: string;
   language: AudioLanguage | string;
   media_url: string;
+  thumbnail_url?: string | null;
   duration_seconds: number | null;
   transcript: string | null;
   created_at?: string;
