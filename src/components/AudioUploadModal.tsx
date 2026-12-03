@@ -22,14 +22,11 @@ import { AudioLanguage } from '../types';
 import {
   validateAudioFile,
   extractAudioDuration,
-  requestPresignedUploadUrl,
-  uploadFileToR2,
+  uploadAudioViaWorker,
   deleteR2ObjectByKey,
   formatDuration,
   formatFileSize,
   MAX_AUDIO_SIZE_MB,
-  R2UploadError,
-  type R2UploadDiagnostics,
 } from '../lib/audioUpload';
 
 interface AudioUploadModalProps {
@@ -55,7 +52,6 @@ type UploadStage =
   | 'idle'
   | 'validating'
   | 'creating_content'
-  | 'requesting_url'
   | 'uploading_r2'
   | 'saving_media';
 
@@ -121,7 +117,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   const [stage, setStage] = useState<UploadStage>('idle');
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [uploadDiagnostics, setUploadDiagnostics] = useState<R2UploadDiagnostics | null>(null);
   const [recoveryState, setRecoveryState] = useState<R2RecoveryState | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
@@ -129,7 +124,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   // Reset modal when opened
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      return;
+    }
 
     setMode('standalone');
     setSelectedFile(null);
@@ -150,7 +147,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     setStage('idle');
     setUploadProgress(0);
     setErrorMessage(null);
-    setUploadDiagnostics(null);
     setRecoveryState(null);
     setIsRecovering(false);
 
@@ -219,7 +215,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   const handleFileSelect = async (file: File | null) => {
     setErrorMessage(null);
-    setUploadDiagnostics(null);
     setDurationWarning(null);
 
     if (!file) {
@@ -229,7 +224,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       return;
     }
 
-    // Immediate validation before requesting presigned URL
+    // Immediate validation before uploading
     const validation = validateAudioFile(file);
     if (!validation.valid) {
       setSelectedFile(null);
@@ -243,8 +238,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       return;
     }
 
+    const mimeType = validation.contentType || 'audio/mpeg';
     setSelectedFile(file);
-    setValidatedMimeType(validation.contentType || 'audio/mpeg');
+    setValidatedMimeType(mimeType);
 
     // Auto-populate slug from file name if standalone and slug is still empty
     if (autoSlug && !slug && !titleEn.trim()) {
@@ -371,9 +367,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     if (isBusy) return;
 
     setErrorMessage(null);
-    setUploadDiagnostics(null);
 
-    // 1. Validate audio file strictly BEFORE requesting presigned URL
+    // 1. Validate audio file strictly BEFORE uploading
     const validation = validateAudioFile(selectedFile);
     if (!validation.valid || !selectedFile || !validation.contentType) {
       const msg = validation.error || 'Please select a valid MP3, WAV, or M4A audio file.';
@@ -536,35 +531,20 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         }
       }
 
-      // Step 4: Request R2 presigned upload URL from deployed Edge Function
-      setStage('requesting_url');
-      const presigned = await requestPresignedUploadUrl(
-        selectedFile.name,
-        validation.contentType
-      );
-
-      // Step 5: Upload actual binary File directly to Cloudflare R2 via PUT
-      // Uses presigned.effectiveContentType so PUT Content-Type matches the presigned signature exactly
+      // Step 4: Upload audio file via Cloudflare Worker API (FormData with file & fileName)
       setStage('uploading_r2');
-      await uploadFileToR2(
-        presigned.uploadUrl,
+      const uploadResult = await uploadAudioViaWorker(
         selectedFile,
-        presigned.effectiveContentType,
-        (pct) => setUploadProgress(pct),
-        {
-          requestedContentType: presigned.requestedContentType,
-          extraHeaders: presigned.extraHeaders,
-          inspection: presigned.inspection,
-        }
+        (pct) => setUploadProgress(pct)
       );
 
       r2Uploaded = true;
-      uploadedPublicUrl = presigned.publicUrl;
-      uploadedObjectKey = presigned.objectKey;
+      uploadedPublicUrl = uploadResult.publicUrl;
+      uploadedObjectKey = uploadResult.objectKey;
 
-      // Step 6: Insert uploaded audio metadata into content_media
+      // Step 5: Insert uploaded audio metadata into content_media
       setStage('saving_media');
-      await insertContentMediaRecord(targetContentId, presigned.publicUrl);
+      await insertContentMediaRecord(targetContentId, uploadResult.publicUrl);
 
       toast.success(
         mode === 'standalone'
@@ -578,7 +558,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       const actualError = err?.message || 'Audio upload failed.';
 
       if (r2Uploaded && uploadedPublicUrl) {
-        // R2 upload succeeded, but content_media DB insertion failed -> retain URL & object key for recovery
+        // Upload succeeded, but content_media DB insertion failed -> retain URL & object key for recovery
         const targetId = createdStandaloneContentId || selectedContentId;
         setRecoveryState({
           publicUrl: uploadedPublicUrl,
@@ -590,9 +570,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         setErrorMessage(
           `File uploaded to R2, but database insertion failed: ${actualError}`
         );
-        toast.error('R2 upload succeeded, but saving to database failed.');
+        toast.error('Audio upload succeeded, but saving to database failed.');
       } else {
-        // Roll back newly created standalone content_items row if R2 upload never completed
+        // Roll back newly created standalone content_items row if upload never completed
         if (createdStandaloneContentId) {
           try {
             await supabase
@@ -602,9 +582,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
           } catch (rollbackErr) {
             console.warn('Could not roll back orphan standalone content_item:', rollbackErr);
           }
-        }
-        if (err instanceof R2UploadError) {
-          setUploadDiagnostics(err.diagnostics);
         }
         setErrorMessage(actualError);
         toast.error(actualError);
@@ -620,10 +597,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         return 'Validating audio file & metadata...';
       case 'creating_content':
         return 'Creating audio content item & translations...';
-      case 'requesting_url':
-        return 'Requesting secure R2 presigned upload URL...';
       case 'uploading_r2':
-        return `Uploading audio directly to Cloudflare R2 (${uploadProgress}%)...`;
+        return `Uploading audio to Cloudflare Worker (${uploadProgress}%)...`;
       case 'saving_media':
         return 'Saving audio record to content_media...';
       default:
@@ -681,7 +656,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 onClick={() => {
                   setMode('standalone');
                   setErrorMessage(null);
-                  setUploadDiagnostics(null);
                 }}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
                   mode === 'standalone'
@@ -714,7 +688,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 onClick={() => {
                   setMode('attach');
                   setErrorMessage(null);
-                  setUploadDiagnostics(null);
                 }}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
                   mode === 'attach'
@@ -818,105 +791,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           {/* Error Banner */}
           {errorMessage && !recoveryState && (
-            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs space-y-2.5">
-              <div className="flex items-start gap-2.5">
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                <span className="leading-relaxed break-words">{errorMessage}</span>
-              </div>
-
-              {uploadDiagnostics && (
-                <div className="bg-white/90 border border-red-200/80 rounded-lg p-3 space-y-2 text-[11px] text-neutral-700">
-                  <div className="flex items-center justify-between gap-2 border-b border-red-100 pb-1.5">
-                    <span className="font-semibold text-red-900">
-                      R2 Upload Diagnostics (HTTP {uploadDiagnostics.httpStatus}
-                      {uploadDiagnostics.s3ErrorCode ? ` • ${uploadDiagnostics.s3ErrorCode}` : ''})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        copyToClipboard(
-                          JSON.stringify(uploadDiagnostics, null, 2),
-                          'R2 diagnostics'
-                        )
-                      }
-                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium text-neutral-600 hover:text-neutral-900 bg-neutral-100 hover:bg-neutral-200/80 rounded cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" />
-                      <span>Copy</span>
-                    </button>
-                  </div>
-
-                  {uploadDiagnostics.detectedIssues.length > 0 && (
-                    <div className="bg-amber-50 border border-amber-200 rounded p-2 text-amber-950 space-y-1">
-                      <p className="font-semibold text-[10px] uppercase tracking-wide text-amber-800">
-                        Detected Presigned URL / Request Issue
-                      </p>
-                      {uploadDiagnostics.detectedIssues.map((issue, idx) => (
-                        <p key={idx} className="leading-relaxed">
-                          {issue}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono text-[10px]">
-                    <div className="truncate" title={uploadDiagnostics.targetUrl}>
-                      <span className="text-neutral-500">Target: </span>
-                      <span className="text-neutral-900">
-                        {uploadDiagnostics.method} {uploadDiagnostics.targetHost}
-                      </span>
-                    </div>
-                    <div className="truncate" title={uploadDiagnostics.pageOrigin}>
-                      <span className="text-neutral-500">Origin: </span>
-                      <span className="text-neutral-900">{uploadDiagnostics.pageOrigin}</span>
-                    </div>
-                    <div>
-                      <span className="text-neutral-500">Presign Content-Type: </span>
-                      <span className="text-neutral-900">
-                        {uploadDiagnostics.requestedContentType}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-neutral-500">PUT Content-Type: </span>
-                      <span className="text-neutral-900">
-                        {uploadDiagnostics.putContentType}{' '}
-                        ({uploadDiagnostics.contentTypeMatched ? 'exact match' : 'differs'})
-                      </span>
-                    </div>
-                    <div className="sm:col-span-2 break-all">
-                      <span className="text-neutral-500">X-Amz-SignedHeaders: </span>
-                      <span className="text-neutral-900">
-                        {uploadDiagnostics.signedHeaders.length > 0
-                          ? uploadDiagnostics.signedHeaders.join('; ')
-                          : '(none in URL)'}
-                      </span>
-                    </div>
-                    {uploadDiagnostics.checksumParams.length > 0 && (
-                      <div className="sm:col-span-2 break-all">
-                        <span className="text-neutral-500">Checksum Params: </span>
-                        <span className="text-neutral-900">
-                          {uploadDiagnostics.checksumParams.join(', ')}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {uploadDiagnostics.responseBody && (
-                    <div className="pt-1 border-t border-neutral-100">
-                      <span className="text-[10px] font-semibold text-neutral-500 block mb-0.5">
-                        Response Body (HTTP {uploadDiagnostics.httpStatus}
-                        {uploadDiagnostics.httpStatusText
-                          ? ` — ${uploadDiagnostics.httpStatusText}`
-                          : ''}
-                        ):
-                      </span>
-                      <pre className="text-[10px] font-mono bg-neutral-50 border border-neutral-200 rounded p-2 whitespace-pre-wrap break-all max-h-28 overflow-y-auto text-neutral-800">
-                        {uploadDiagnostics.responseBody}
-                      </pre>
-                    </div>
-                  )}
-                </div>
-              )}
+            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <span className="leading-relaxed break-words">{errorMessage}</span>
             </div>
           )}
 
@@ -1028,7 +905,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/x-wav,audio/mp4,audio/x-m4a"
+              accept=".mp3,.wav,.m4a,audio/mpeg,audio/mp3,audio/wav,audio/x-wav,audio/mp4,audio/x-m4a,audio/m4a,audio/aac"
               onChange={(e) => handleFileSelect(e.target.files?.[0] || null)}
               disabled={isBusy || !!recoveryState}
               className="hidden"
@@ -1276,8 +1153,6 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                         ? `${uploadProgress}%`
                         : stage === 'saving_media'
                         ? '95%'
-                        : stage === 'requesting_url'
-                        ? '35%'
                         : stage === 'creating_content'
                         ? '20%'
                         : '10%',
