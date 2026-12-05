@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
-import { AudioLanguage, ContentMediaItem } from '../types';
+import { AudioLanguage, ContentMediaItem, VideoFormat } from '../types';
 import {
   validateVideoFile,
   validateThumbnailFile,
@@ -117,6 +117,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   const [transcript, setTranscript] = useState('');
 
   // Standalone Video Fields
+  const [videoFormat, setVideoFormat] = useState<VideoFormat | ''>('');
   const [titleHi, setTitleHi] = useState('');
   const [titleEn, setTitleEn] = useState('');
   const [titleMr, setTitleMr] = useState('');
@@ -177,6 +178,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     if (editItem) {
       const standalone = editItem.content_items?.type === 'video';
       setMode(standalone ? 'standalone' : 'attach');
+      const savedFormat = editItem.content_items?.video_format;
+      setVideoFormat(savedFormat === 'short' || savedFormat === 'long' ? savedFormat : '');
       setLanguage((editItem.language as AudioLanguage) || 'hi');
       setDurationSeconds(
         editItem.duration_seconds !== null && editItem.duration_seconds !== undefined
@@ -194,6 +197,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       setAutoSlug(false);
     } else {
       setMode('standalone');
+      setVideoFormat('');
       setLanguage('hi');
       setDurationSeconds('');
       setTranscript('');
@@ -515,6 +519,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     const isStandalone = editItem.content_items?.type === 'video';
 
     if (isStandalone) {
+      if (videoFormat !== 'short' && videoFormat !== 'long') {
+        setErrorMessage('Please select a Video Format (Short (Reels) or Long Video).');
+        return;
+      }
+
       const hasAnyTitle =
         titleHi.trim().length > 0 ||
         titleEn.trim().length > 0 ||
@@ -636,13 +645,28 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
       if (isStandalone && editItem.content_id) {
         const cleanSlug = slug.trim().toLowerCase();
-        if (cleanSlug !== editItem.content_items?.slug) {
-          const { error: slugUpdateErr } = await supabase
+        const slugChanged = cleanSlug !== editItem.content_items?.slug;
+        const formatChanged =
+          (videoFormat === 'short' || videoFormat === 'long') &&
+          videoFormat !== (editItem.content_items?.video_format ?? null);
+
+        if (slugChanged || formatChanged) {
+          const contentUpdatePayload: Record<string, any> = {
+            updated_at: new Date().toISOString(),
+          };
+          if (slugChanged) {
+            contentUpdatePayload.slug = cleanSlug;
+          }
+          if (formatChanged) {
+            contentUpdatePayload.video_format = videoFormat;
+          }
+
+          const { error: contentUpdateErr } = await supabase
             .from('content_items')
-            .update({ slug: cleanSlug, updated_at: new Date().toISOString() })
+            .update(contentUpdatePayload)
             .eq('id', editItem.content_id);
-          if (slugUpdateErr) {
-            throw new Error(`Failed to update slug: ${slugUpdateErr.message}`);
+          if (contentUpdateErr) {
+            throw new Error(`Failed to update video content item: ${contentUpdateErr.message}`);
           }
         }
         await saveStandaloneTranslations(editItem.content_id);
@@ -738,6 +762,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     }
 
     if (mode === 'standalone') {
+      if (videoFormat !== 'short' && videoFormat !== 'long') {
+        setErrorMessage('Please select a Video Format (Short (Reels) or Long Video).');
+        return;
+      }
+
       const hasAnyTitle =
         titleHi.trim().length > 0 ||
         titleEn.trim().length > 0 ||
@@ -807,6 +836,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
           .insert([
             {
               type: 'video',
+              video_format: videoFormat,
               slug: cleanSlug,
               status: 'published',
               published_at: new Date().toISOString(),
@@ -1446,16 +1476,39 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
             </div>
           </div>
 
-          {/* Standalone Video Title & Slug Fields */}
+          {/* Standalone Video Format, Title & Slug Fields */}
           {((!isEditMode && mode === 'standalone') || isStandaloneEdit) && (
             <div className="space-y-4 p-4 rounded-xl bg-neutral-50/70 border border-neutral-200/80">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-neutral-800">
-                  Standalone Video Titles & Slug
+                  Standalone Video Details &amp; Format
                 </span>
                 <span className="text-[11px] text-neutral-400">
-                  At least one title required
+                  Format &amp; at least one title required
                 </span>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="dharma-video-format-select"
+                  className="block text-[11px] font-semibold text-neutral-700 mb-1"
+                >
+                  Video Format <span className="text-red-500">*</span>
+                </label>
+                <select
+                  id="dharma-video-format-select"
+                  required
+                  value={videoFormat}
+                  onChange={(e) => setVideoFormat(e.target.value as VideoFormat)}
+                  disabled={isBusy || !!recoveryState}
+                  className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 cursor-pointer disabled:opacity-60"
+                >
+                  <option value="" disabled>
+                    Select video format...
+                  </option>
+                  <option value="short">Short (Reels)</option>
+                  <option value="long">Long Video</option>
+                </select>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

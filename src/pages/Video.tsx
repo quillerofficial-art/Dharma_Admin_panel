@@ -57,6 +57,7 @@ const Video: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<'all' | 'standalone' | 'linked'>('all');
+  const [formatFilter, setFormatFilter] = useState<'all' | 'short' | 'long'>('all');
 
   // Upload / Edit modal
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
@@ -100,6 +101,7 @@ const Video: React.FC = () => {
           content_items (
             id,
             type,
+            video_format,
             slug,
             status,
             content_translations (
@@ -189,6 +191,10 @@ const Video: React.FC = () => {
       if (modeFilter === 'standalone' && !standalone) return false;
       if (modeFilter === 'linked' && standalone) return false;
 
+      if (formatFilter !== 'all' && item.content_items?.video_format !== formatFilter) {
+        return false;
+      }
+
       if (!q) return true;
 
       const translations = item.content_items?.content_translations || [];
@@ -210,15 +216,19 @@ const Video: React.FC = () => {
         matchesUrl
       );
     });
-  }, [items, searchQuery, languageFilter, modeFilter]);
+  }, [items, searchQuery, languageFilter, modeFilter, formatFilter]);
 
   const hasActiveFilters =
-    searchQuery.trim() !== '' || languageFilter !== 'all' || modeFilter !== 'all';
+    searchQuery.trim() !== '' ||
+    languageFilter !== 'all' ||
+    modeFilter !== 'all' ||
+    formatFilter !== 'all';
 
   const handleClearFilters = () => {
     setSearchQuery('');
     setLanguageFilter('all');
     setModeFilter('all');
+    setFormatFilter('all');
   };
 
   const handleCopyUrl = async (item: ContentMediaItem) => {
@@ -483,6 +493,22 @@ const Video: React.FC = () => {
             </select>
           </div>
 
+          {/* Format Filter */}
+          <div className="w-full md:w-44">
+            <select
+              value={formatFilter}
+              onChange={(e) =>
+                setFormatFilter(e.target.value as 'all' | 'short' | 'long')
+              }
+              aria-label="Filter by video format"
+              className="w-full px-3 py-2 text-xs bg-neutral-50 border border-neutral-200 rounded-lg focus:outline-none focus:bg-white focus:border-orange-500 focus:ring-2 focus:ring-orange-500/15"
+            >
+              <option value="all">All Formats</option>
+              <option value="short">Short (Reels)</option>
+              <option value="long">Long Video</option>
+            </select>
+          </div>
+
           {hasActiveFilters && (
             <button
               type="button"
@@ -545,6 +571,7 @@ const Video: React.FC = () => {
                 <th className="py-3 px-4 w-36">Thumbnail</th>
                 <th className="py-3 px-4 min-w-[210px]">Title & Transcript</th>
                 <th className="py-3 px-4 min-w-[170px]">Linked Content / Status</th>
+                <th className="py-3 px-4 w-32">Format</th>
                 <th className="py-3 px-4 w-24">Language</th>
                 <th className="py-3 px-4 w-24">Duration</th>
                 <th className="py-3 px-4 w-28">Playback</th>
@@ -568,6 +595,9 @@ const Video: React.FC = () => {
                       <div className="h-2.5 bg-neutral-100 rounded w-32" />
                     </td>
                     <td className="py-3.5 px-4">
+                      <div className="h-5 bg-neutral-200 rounded w-24" />
+                    </td>
+                    <td className="py-3.5 px-4">
                       <div className="h-5 bg-neutral-200 rounded w-14" />
                     </td>
                     <td className="py-3.5 px-4">
@@ -586,7 +616,7 @@ const Video: React.FC = () => {
                 ))
               ) : filteredItems.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-14 px-4 text-center">
+                  <td colSpan={9} className="py-14 px-4 text-center">
                     <div className="w-12 h-12 rounded-2xl bg-orange-50 border border-orange-100 text-orange-600 flex items-center justify-center mx-auto mb-3">
                       <VideoIcon className="w-6 h-6" />
                     </div>
@@ -738,6 +768,21 @@ const Video: React.FC = () => {
                         )}
                       </td>
 
+                      {/* Format */}
+                      <td className="py-3.5 px-4">
+                        {item.content_items?.video_format === 'short' ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-purple-50 text-purple-700 border border-purple-200/80 whitespace-nowrap">
+                            Short (Reels)
+                          </span>
+                        ) : item.content_items?.video_format === 'long' ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-sky-50 text-sky-700 border border-sky-200/80 whitespace-nowrap">
+                            Long Video
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-neutral-400">—</span>
+                        )}
+                      </td>
+
                       {/* Language */}
                       <td className="py-3.5 px-4">
                         <span
@@ -879,6 +924,11 @@ const Video: React.FC = () => {
                   {getDisplayTitle(playingItem)}
                 </h3>
                 <p className="text-[11px] text-neutral-500 mt-0.5">
+                  {playingItem.content_items?.video_format === 'short'
+                    ? 'Short (Reels) · '
+                    : playingItem.content_items?.video_format === 'long'
+                    ? 'Long Video · '
+                    : ''}
                   Language: {(playingItem.language || '').toUpperCase()} · Duration:{' '}
                   {formatDuration(playingItem.duration_seconds)}
                 </p>

@@ -61,6 +61,7 @@ export type ContentType =
   | 'discovery'
   | 'audio'
   | 'video';
+export type VideoFormat = 'short' | 'long';
 export type ContentStatus = 'draft' | 'published' | 'archived';
 
 export interface ContentItem {
@@ -68,6 +69,7 @@ export interface ContentItem {
   category_id?: string | null;
   subtopic_id?: string | null;
   type: ContentType;
+  video_format?: VideoFormat | null;
   slug: string;
   status: ContentStatus;
   published_at?: string | null;
@@ -252,6 +254,7 @@ export interface ContentMediaItem {
   content_items?: {
     id: string;
     type: string;
+    video_format?: VideoFormat | null;
     slug: string;
     status: string;
     content_translations?: Array<{
