@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   UploadCloud,
@@ -30,6 +30,7 @@ import {
   formatFileSize,
   MAX_MEDIA_SIZE_MB,
 } from '../lib/mediaUpload';
+import { MediaCompressionPanel } from './MediaCompressionPanel';
 
 interface AudioUploadModalProps {
   isOpen: boolean;
@@ -98,6 +99,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   // Shared Audio File & Metadata fields
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploadAudioFile, setUploadAudioFile] = useState<File | null>(null);
+  const [isCompressingAudio, setIsCompressingAudio] = useState(false);
   const [validatedMimeType, setValidatedMimeType] = useState<string>('');
   const [language, setLanguage] = useState<AudioLanguage>('hi');
   const [durationSeconds, setDurationSeconds] = useState<string>('');
@@ -126,7 +129,11 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   const [recoveryState, setRecoveryState] = useState<R2RecoveryState | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
-  const isBusy = stage !== 'idle' || isRecovering;
+  const isBusy = stage !== 'idle' || isRecovering || isCompressingAudio;
+
+  const handleAudioFileChoiceChange = useCallback((chosenFile: File | null) => {
+    setUploadAudioFile(chosenFile);
+  }, []);
 
   // Reset or populate modal when opened
   useEffect(() => {
@@ -135,6 +142,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
 
     setSelectedFile(null);
+    setUploadAudioFile(null);
+    setIsCompressingAudio(false);
     setValidatedMimeType('');
     setIsExtractingDuration(false);
     setDurationWarning(null);
@@ -246,6 +255,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
     if (!file) {
       setSelectedFile(null);
+      setUploadAudioFile(null);
       setValidatedMimeType('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -256,6 +266,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     const validation = validateAudioFile(file);
     if (!validation.valid) {
       setSelectedFile(null);
+      setUploadAudioFile(null);
       setValidatedMimeType('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -270,6 +281,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
     const mimeType = validation.contentType || 'audio/mpeg';
     setSelectedFile(file);
+    setUploadAudioFile(file);
     setValidatedMimeType(mimeType);
 
     if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
@@ -489,8 +501,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       }
     }
 
-    if (selectedFile) {
-      const validation = validateAudioFile(selectedFile);
+    const fileToUpload = selectedFile ? uploadAudioFile || selectedFile : null;
+
+    if (fileToUpload) {
+      const validation = validateAudioFile(fileToUpload);
       if (!validation.valid) {
         const msg = validation.error || 'Please select a valid MP3, WAV, or M4A audio file.';
         setErrorMessage(msg);
@@ -532,10 +546,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       // 2. Delete old R2 file(s)
       // 3. Update Supabase record with new URLs
       // If DB update fails, clean up newly uploaded files.
-      if (selectedFile) {
+      if (fileToUpload) {
         setStage('uploading_r2');
         const uploadResult = await uploadAudioViaWorker(
-          selectedFile,
+          fileToUpload,
           (pct) => setUploadProgress(pct)
         );
         newlyUploadedUrl = uploadResult.publicUrl;
@@ -622,9 +636,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       return;
     }
 
-    // Create Mode: Validate audio file strictly BEFORE uploading
-    const validation = validateAudioFile(selectedFile);
-    if (!validation.valid || !selectedFile || !validation.contentType) {
+    // Create Mode: Validate chosen audio file strictly BEFORE uploading
+    const fileToUpload = uploadAudioFile || selectedFile;
+    const validation = validateAudioFile(fileToUpload);
+    if (!validation.valid || !fileToUpload || !validation.contentType) {
       const msg = validation.error || 'Please select a valid MP3, WAV, or M4A audio file.';
       setErrorMessage(msg);
       toast.error(msg);
@@ -738,10 +753,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         await saveStandaloneTranslations(targetContentId);
       }
 
-      // Upload audio file via Cloudflare Worker API (file, fileName, mediaType = 'audio')
+      // Upload chosen audio file via Cloudflare Worker API (file, fileName, mediaType = 'audio')
       setStage('uploading_r2');
       const uploadResult = await uploadAudioViaWorker(
-        selectedFile,
+        fileToUpload,
         (pct) => setUploadProgress(pct)
       );
 
@@ -1224,6 +1239,19 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 </button>
               </div>
             )}
+
+            {selectedFile && !recoveryState && (
+              <div className="pt-1.5">
+                <MediaCompressionPanel
+                  mediaKind="audio"
+                  originalFile={selectedFile}
+                  durationSeconds={durationSeconds ? Number(durationSeconds) : null}
+                  disabled={stage !== 'idle' || isRecovering}
+                  onFileChoiceChange={handleAudioFileChoiceChange}
+                  onCompressionBusyChange={setIsCompressingAudio}
+                />
+              </div>
+            )}
           </div>
 
           {/* Standalone Audio Title & Slug Fields */}
@@ -1448,7 +1476,13 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 {isBusy ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>{isEditMode ? 'Saving...' : 'Uploading...'}</span>
+                    <span>
+                      {isCompressingAudio
+                        ? 'Compressing...'
+                        : isEditMode
+                        ? 'Saving...'
+                        : 'Uploading...'}
+                    </span>
                   </>
                 ) : (
                   <>

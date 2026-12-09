@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   UploadCloud,
@@ -33,6 +33,7 @@ import {
   MAX_MEDIA_SIZE_MB,
   MAX_THUMBNAIL_SIZE_MB,
 } from '../lib/mediaUpload';
+import { MediaCompressionPanel } from './MediaCompressionPanel';
 
 interface VideoUploadModalProps {
   isOpen: boolean;
@@ -104,6 +105,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
   // Video & Thumbnail Files
   const [selectedVideoFile, setSelectedVideoFile] = useState<File | null>(null);
+  const [uploadVideoFile, setUploadVideoFile] = useState<File | null>(null);
+  const [isCompressingVideo, setIsCompressingVideo] = useState(false);
   const [validatedVideoMime, setValidatedVideoMime] = useState<string>('');
   const [selectedThumbnailFile, setSelectedThumbnailFile] = useState<File | null>(null);
   const [validatedThumbnailMime, setValidatedThumbnailMime] = useState<string>('');
@@ -138,7 +141,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   const [recoveryState, setRecoveryState] = useState<R2RecoveryState | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
-  const isBusy = stage !== 'idle' || isRecovering;
+  const isBusy = stage !== 'idle' || isRecovering || isCompressingVideo;
+
+  const handleVideoFileChoiceChange = useCallback((chosenFile: File | null) => {
+    setUploadVideoFile(chosenFile);
+  }, []);
 
   // Manage local object URL for thumbnail preview
   useEffect(() => {
@@ -158,6 +165,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     if (!isOpen) return;
 
     setSelectedVideoFile(null);
+    setUploadVideoFile(null);
+    setIsCompressingVideo(false);
     setValidatedVideoMime('');
     setSelectedThumbnailFile(null);
     setValidatedThumbnailMime('');
@@ -274,6 +283,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
     if (!file) {
       setSelectedVideoFile(null);
+      setUploadVideoFile(null);
       setValidatedVideoMime('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -284,6 +294,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     const validation = validateVideoFile(file);
     if (!validation.valid) {
       setSelectedVideoFile(null);
+      setUploadVideoFile(null);
       setValidatedVideoMime('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -295,6 +306,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     }
 
     setSelectedVideoFile(file);
+    setUploadVideoFile(file);
     setValidatedVideoMime(validation.contentType || 'video/mp4');
 
     if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
@@ -550,8 +562,10 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       }
     }
 
-    if (selectedVideoFile) {
-      const videoValidation = validateVideoFile(selectedVideoFile);
+    const videoFileToUpload = selectedVideoFile ? uploadVideoFile || selectedVideoFile : null;
+
+    if (videoFileToUpload) {
+      const videoValidation = validateVideoFile(videoFileToUpload);
       if (!videoValidation.valid) {
         const msg = videoValidation.error || 'Invalid replacement video file.';
         setErrorMessage(msg);
@@ -604,11 +618,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       // 2. Delete old R2 file(s)
       // 3. Update Supabase record with new URLs
       // If DB update fails, clean up newly uploaded files.
-      if (selectedVideoFile || selectedThumbnailFile) {
+      if (videoFileToUpload || selectedThumbnailFile) {
         setStage('uploading_r2');
         const uploadResult = await uploadVideoViaWorker(
           {
-            videoFile: selectedVideoFile,
+            videoFile: videoFileToUpload,
             thumbnailFile: selectedThumbnailFile,
           },
           (pct) => setUploadProgress(pct)
@@ -616,7 +630,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
         const oldUrlsToDelete: string[] = [];
 
-        if (selectedVideoFile && uploadResult.publicUrl) {
+        if (videoFileToUpload && uploadResult.publicUrl) {
           newlyUploadedUrls.push(uploadResult.publicUrl);
           if (editItem.media_url && editItem.media_url !== uploadResult.publicUrl) {
             oldUrlsToDelete.push(editItem.media_url);
@@ -733,8 +747,9 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     }
 
     // Create Mode validation
-    const videoValidation = validateVideoFile(selectedVideoFile);
-    if (!videoValidation.valid || !selectedVideoFile) {
+    const videoFileToUpload = uploadVideoFile || selectedVideoFile;
+    const videoValidation = validateVideoFile(videoFileToUpload);
+    if (!videoValidation.valid || !videoFileToUpload) {
       const msg = videoValidation.error || 'Please select a valid MP4, WEBM, or MOV video file.';
       setErrorMessage(msg);
       toast.error(msg);
@@ -866,11 +881,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
         await saveStandaloneTranslations(targetContentId);
       }
 
-      // Upload video & thumbnail via Cloudflare Worker API
+      // Upload chosen video & thumbnail via Cloudflare Worker API
       setStage('uploading_r2');
       const uploadResult = await uploadVideoViaWorker(
         {
-          videoFile: selectedVideoFile,
+          videoFile: videoFileToUpload,
           thumbnailFile: selectedThumbnailFile,
         },
         (pct) => setUploadProgress(pct)
@@ -1476,6 +1491,17 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
             </div>
           </div>
 
+          {selectedVideoFile && !recoveryState && (
+            <MediaCompressionPanel
+              mediaKind="video"
+              originalFile={selectedVideoFile}
+              durationSeconds={durationSeconds ? Number(durationSeconds) : null}
+              disabled={stage !== 'idle' || isRecovering}
+              onFileChoiceChange={handleVideoFileChoiceChange}
+              onCompressionBusyChange={setIsCompressingVideo}
+            />
+          )}
+
           {/* Standalone Video Format, Title & Slug Fields */}
           {((!isEditMode && mode === 'standalone') || isStandaloneEdit) && (
             <div className="space-y-4 p-4 rounded-xl bg-neutral-50/70 border border-neutral-200/80">
@@ -1721,7 +1747,13 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                 {isBusy ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>{isEditMode ? 'Saving...' : 'Uploading...'}</span>
+                    <span>
+                      {isCompressingVideo
+                        ? 'Compressing...'
+                        : isEditMode
+                        ? 'Saving...'
+                        : 'Uploading...'}
+                    </span>
                   </>
                 ) : (
                   <>

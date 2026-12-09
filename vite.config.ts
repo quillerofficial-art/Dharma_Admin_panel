@@ -23,6 +23,9 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react(), tailwindcss()],
+    optimizeDeps: {
+      exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
