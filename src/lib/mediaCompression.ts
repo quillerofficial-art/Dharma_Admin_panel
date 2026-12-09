@@ -41,7 +41,8 @@ export class CompressionCancelledError extends Error {
 let ffmpegInstance: FFmpeg | null = null;
 let cachedCoreURL: string | null = null;
 let cachedWasmURL: string | null = null;
-let activeJobLock = false;
+let latestJobId = 0;
+let activeJobId = 0;
 
 export function isMobileBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -118,6 +119,7 @@ export function analyzeAudioEfficiency(
  * Only invoked when compression is explicitly requested.
  */
 async function ensureFfmpegLoaded(
+  jobId: number,
   onStatus?: (message: string) => void,
   signal?: AbortSignal
 ): Promise<FFmpeg> {
@@ -126,7 +128,7 @@ async function ensureFfmpegLoaded(
     throw new Error(support.reason || 'FFmpeg.wasm is not supported on this device.');
   }
 
-  if (signal?.aborted) {
+  if (signal?.aborted || activeJobId !== jobId) {
     throw new CompressionCancelledError();
   }
 
@@ -150,7 +152,7 @@ async function ensureFfmpegLoaded(
     let lastError: unknown = null;
 
     for (const base of CORE_CDN_BASES) {
-      if (signal?.aborted) {
+      if (signal?.aborted || activeJobId !== jobId) {
         throw new CompressionCancelledError();
       }
       try {
@@ -175,7 +177,7 @@ async function ensureFfmpegLoaded(
     }
   }
 
-  if (signal?.aborted) {
+  if (signal?.aborted || activeJobId !== jobId) {
     throw new CompressionCancelledError();
   }
 
@@ -188,6 +190,15 @@ async function ensureFfmpegLoaded(
     { signal }
   );
 
+  if (signal?.aborted || activeJobId !== jobId) {
+    try {
+      ffmpeg.terminate();
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw new CompressionCancelledError();
+  }
+
   ffmpegInstance = ffmpeg;
   return ffmpeg;
 }
@@ -196,6 +207,8 @@ async function ensureFfmpegLoaded(
  * Immediately terminate the FFmpeg worker to cancel an active job and free memory.
  */
 export function terminateFfmpegInstance(): void {
+  latestJobId += 1;
+  activeJobId = 0;
   if (ffmpegInstance) {
     try {
       ffmpegInstance.terminate();
@@ -204,7 +217,6 @@ export function terminateFfmpegInstance(): void {
     }
     ffmpegInstance = null;
   }
-  activeJobLock = false;
 }
 
 function getSafeExtension(fileName: string, fallback: string): string {
@@ -260,20 +272,32 @@ export async function compressVideoFile(
     signal?: AbortSignal;
   }
 ): Promise<CompressionResult> {
-  if (activeJobLock) {
-    throw new Error('Another compression task is currently running.');
+  // Cancel any stale active worker cleanly before starting this job
+  if (activeJobId !== 0 && ffmpegInstance) {
+    try {
+      ffmpegInstance.terminate();
+    } catch {
+      // Ignore termination error
+    }
+    ffmpegInstance = null;
   }
-  activeJobLock = true;
+
+  latestJobId += 1;
+  const myJobId = latestJobId;
+  activeJobId = myJobId;
 
   const { onProgress, onStatus, signal } = options || {};
   const inputExt = getSafeExtension(file.name, '.mp4');
-  const inputPath = `vid_in_${Date.now()}${inputExt}`;
-  const outputPath = `vid_out_${Date.now()}.mp4`;
+  const inputPath = `vid_in_${myJobId}_${Date.now()}${inputExt}`;
+  const outputPath = `vid_out_${myJobId}_${Date.now()}.mp4`;
 
   let ffmpeg: FFmpeg | null = null;
   let lastLogMessage = '';
 
+  const isStale = () => Boolean(signal?.aborted) || activeJobId !== myJobId;
+
   const progressHandler = ({ progress }: { progress: number }) => {
+    if (isStale()) return;
     if (typeof progress === 'number' && Number.isFinite(progress)) {
       const clamped = Math.max(0, Math.min(99, Math.round(progress * 100)));
       onProgress?.(clamped);
@@ -281,15 +305,16 @@ export async function compressVideoFile(
   };
 
   const logHandler = ({ message }: { message: string }) => {
+    if (isStale()) return;
     if (message && message.trim()) {
       lastLogMessage = message.trim();
     }
   };
 
   try {
-    ffmpeg = await ensureFfmpegLoaded(onStatus, signal);
+    ffmpeg = await ensureFfmpegLoaded(myJobId, onStatus, signal);
 
-    if (signal?.aborted) {
+    if (isStale()) {
       throw new CompressionCancelledError();
     }
 
@@ -297,9 +322,13 @@ export async function compressVideoFile(
     onProgress?.(0);
 
     const fileBytes = await fetchFile(file);
+    if (isStale()) {
+      throw new CompressionCancelledError();
+    }
+
     await ffmpeg.writeFile(inputPath, fileBytes, { signal });
 
-    if (signal?.aborted) {
+    if (isStale()) {
       throw new CompressionCancelledError();
     }
 
@@ -337,7 +366,7 @@ export async function compressVideoFile(
       { signal }
     );
 
-    if (signal?.aborted) {
+    if (isStale()) {
       throw new CompressionCancelledError();
     }
 
@@ -351,6 +380,11 @@ export async function compressVideoFile(
 
     onStatus?.('Finalizing compressed MP4...');
     const outputData = await ffmpeg.readFile(outputPath, undefined, { signal });
+
+    if (isStale()) {
+      throw new CompressionCancelledError();
+    }
+
     const uint8 =
       outputData instanceof Uint8Array
         ? outputData
@@ -390,7 +424,7 @@ export async function compressVideoFile(
     };
   } catch (err) {
     const mapped = mapFfmpegError(err);
-    if (mapped instanceof CompressionCancelledError) {
+    if (mapped instanceof CompressionCancelledError && activeJobId === myJobId) {
       terminateFfmpegInstance();
     }
     throw mapped;
@@ -398,7 +432,7 @@ export async function compressVideoFile(
     if (ffmpeg) {
       ffmpeg.off('progress', progressHandler);
       ffmpeg.off('log', logHandler);
-      if (ffmpeg.loaded) {
+      if (ffmpeg.loaded && activeJobId === myJobId) {
         try {
           await ffmpeg.deleteFile(inputPath);
         } catch {
@@ -411,7 +445,9 @@ export async function compressVideoFile(
         }
       }
     }
-    activeJobLock = false;
+    if (activeJobId === myJobId) {
+      activeJobId = 0;
+    }
   }
 }
 
@@ -429,10 +465,18 @@ export async function compressAudioFile(
     signal?: AbortSignal;
   }
 ): Promise<CompressionResult> {
-  if (activeJobLock) {
-    throw new Error('Another compression task is currently running.');
+  if (activeJobId !== 0 && ffmpegInstance) {
+    try {
+      ffmpegInstance.terminate();
+    } catch {
+      // Ignore termination error
+    }
+    ffmpegInstance = null;
   }
-  activeJobLock = true;
+
+  latestJobId += 1;
+  const myJobId = latestJobId;
+  activeJobId = myJobId;
 
   const { onProgress, onStatus, signal } = options || {};
   const inputExt = getSafeExtension(file.name, '.mp3');
@@ -440,13 +484,16 @@ export async function compressAudioFile(
   const targetExt = keepM4a ? '.m4a' : '.mp3';
   const targetMime = keepM4a ? 'audio/mp4' : 'audio/mpeg';
 
-  const inputPath = `aud_in_${Date.now()}${inputExt}`;
-  const outputPath = `aud_out_${Date.now()}${targetExt}`;
+  const inputPath = `aud_in_${myJobId}_${Date.now()}${inputExt}`;
+  const outputPath = `aud_out_${myJobId}_${Date.now()}${targetExt}`;
 
   let ffmpeg: FFmpeg | null = null;
   let lastLogMessage = '';
 
+  const isStale = () => Boolean(signal?.aborted) || activeJobId !== myJobId;
+
   const progressHandler = ({ progress }: { progress: number }) => {
+    if (isStale()) return;
     if (typeof progress === 'number' && Number.isFinite(progress)) {
       const clamped = Math.max(0, Math.min(99, Math.round(progress * 100)));
       onProgress?.(clamped);
@@ -454,15 +501,16 @@ export async function compressAudioFile(
   };
 
   const logHandler = ({ message }: { message: string }) => {
+    if (isStale()) return;
     if (message && message.trim()) {
       lastLogMessage = message.trim();
     }
   };
 
   try {
-    ffmpeg = await ensureFfmpegLoaded(onStatus, signal);
+    ffmpeg = await ensureFfmpegLoaded(myJobId, onStatus, signal);
 
-    if (signal?.aborted) {
+    if (isStale()) {
       throw new CompressionCancelledError();
     }
 
@@ -470,9 +518,13 @@ export async function compressAudioFile(
     onProgress?.(0);
 
     const fileBytes = await fetchFile(file);
+    if (isStale()) {
+      throw new CompressionCancelledError();
+    }
+
     await ffmpeg.writeFile(inputPath, fileBytes, { signal });
 
-    if (signal?.aborted) {
+    if (isStale()) {
       throw new CompressionCancelledError();
     }
 
@@ -502,7 +554,7 @@ export async function compressAudioFile(
 
     const exitCode = await ffmpeg.exec(args, undefined, { signal });
 
-    if (signal?.aborted) {
+    if (isStale()) {
       throw new CompressionCancelledError();
     }
 
@@ -516,6 +568,11 @@ export async function compressAudioFile(
 
     onStatus?.('Finalizing compressed audio...');
     const outputData = await ffmpeg.readFile(outputPath, undefined, { signal });
+
+    if (isStale()) {
+      throw new CompressionCancelledError();
+    }
+
     const uint8 =
       outputData instanceof Uint8Array
         ? outputData
@@ -554,7 +611,7 @@ export async function compressAudioFile(
     };
   } catch (err) {
     const mapped = mapFfmpegError(err);
-    if (mapped instanceof CompressionCancelledError) {
+    if (mapped instanceof CompressionCancelledError && activeJobId === myJobId) {
       terminateFfmpegInstance();
     }
     throw mapped;
@@ -562,7 +619,7 @@ export async function compressAudioFile(
     if (ffmpeg) {
       ffmpeg.off('progress', progressHandler);
       ffmpeg.off('log', logHandler);
-      if (ffmpeg.loaded) {
+      if (ffmpeg.loaded && activeJobId === myJobId) {
         try {
           await ffmpeg.deleteFile(inputPath);
         } catch {
@@ -575,6 +632,8 @@ export async function compressAudioFile(
         }
       }
     }
-    activeJobLock = false;
+    if (activeJobId === myJobId) {
+      activeJobId = 0;
+    }
   }
 }

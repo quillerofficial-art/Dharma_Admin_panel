@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Sparkles,
   RefreshCw,
@@ -8,6 +8,7 @@ import {
   ArrowDownRight,
   RotateCcw,
   Sliders,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   analyzeAudioEfficiency,
@@ -21,13 +22,19 @@ import {
 } from '../lib/mediaCompression';
 import { formatFileSize } from '../lib/mediaUpload';
 
+export type CompressionResolution =
+  | { status: 'none'; file: null }
+  | { status: 'compressing'; file: null }
+  | { status: 'ready_compressed'; file: File }
+  | { status: 'ready_original'; file: File }
+  | { status: 'needs_confirmation'; file: null; reason: 'error' | 'cancelled' };
+
 interface MediaCompressionPanelProps {
   mediaKind: 'audio' | 'video';
   originalFile: File | null;
   durationSeconds?: number | null;
   disabled?: boolean;
-  onFileChoiceChange: (chosenFile: File | null, isCompressed: boolean) => void;
-  onCompressionBusyChange?: (isCompressing: boolean) => void;
+  onResolutionChange: (resolution: CompressionResolution) => void;
 }
 
 export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
@@ -35,8 +42,7 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
   originalFile,
   durationSeconds,
   disabled = false,
-  onFileChoiceChange,
-  onCompressionBusyChange,
+  onResolutionChange,
 }) => {
   const [stage, setStage] = useState<CompressionStage>('idle');
   const [progress, setProgress] = useState<number>(0);
@@ -44,19 +50,12 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [result, setResult] = useState<CompressionResult | null>(null);
   const [useCompressed, setUseCompressed] = useState<boolean>(false);
+  const [confirmedOriginal, setConfirmedOriginal] = useState<boolean>(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
-  const prevFileRef = useRef<File | null>(null);
+  const runIdRef = useRef<number>(0);
   const previewUrlRef = useRef<string | null>(null);
-
-  const replacePreviewUrl = (nextUrl: string | null) => {
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-    }
-    previewUrlRef.current = nextUrl;
-    setPreviewUrl(nextUrl);
-  };
 
   const isCompressing = stage === 'loading_engine' || stage === 'compressing';
   const supportCheck = isFfmpegSupported();
@@ -65,37 +64,162 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
       ? analyzeAudioEfficiency(originalFile, durationSeconds)
       : null;
 
-  useEffect(() => {
-    onCompressionBusyChange?.(isCompressing);
-  }, [isCompressing, onCompressionBusyChange]);
-
-  // Reset compression state whenever originalFile changes
-  useEffect(() => {
-    if (prevFileRef.current === originalFile) return;
-    prevFileRef.current = originalFile;
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-      terminateFfmpegInstance();
+  const replacePreviewUrl = useCallback((nextUrl: string | null) => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
     }
+    previewUrlRef.current = nextUrl;
+    setPreviewUrl(nextUrl);
+  }, []);
 
-    setStage('idle');
-    setProgress(0);
-    setStatusMessage('');
-    setErrorMessage(null);
-    setResult(null);
-    setUseCompressed(false);
-    replacePreviewUrl(null);
+  const startCompressionForFile = useCallback(
+    async (fileToCompress: File) => {
+      // Cancel any previous in-flight compression job first
+      runIdRef.current += 1;
+      const myRunId = runIdRef.current;
 
-    onFileChoiceChange(originalFile, false);
-  }, [originalFile, onFileChoiceChange]);
-
-  // Cleanup preview object URL & abort active compression on unmount
-  useEffect(() => {
-    return () => {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        terminateFfmpegInstance();
+      }
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setStage('loading_engine');
+      setProgress(0);
+      setStatusMessage('Preparing FFmpeg.wasm...');
+      setErrorMessage(null);
+      setResult(null);
+      setUseCompressed(false);
+      setConfirmedOriginal(false);
+      replacePreviewUrl(null);
+      onResolutionChange({ status: 'compressing', file: null });
+
+      try {
+        const compressor = mediaKind === 'video' ? compressVideoFile : compressAudioFile;
+        const compressionResult = await compressor(fileToCompress, {
+          signal: controller.signal,
+          onStatus: (msg) => {
+            if (runIdRef.current !== myRunId || controller.signal.aborted) return;
+            setStatusMessage(msg);
+            if (msg.toLowerCase().includes('compressing')) {
+              setStage('compressing');
+            }
+          },
+          onProgress: (pct) => {
+            if (runIdRef.current !== myRunId || controller.signal.aborted) return;
+            setStage('compressing');
+            setProgress(pct);
+          },
+        });
+
+        // Ignore stale results if another file replaced this one or it was cancelled
+        if (runIdRef.current !== myRunId || controller.signal.aborted) {
+          return;
+        }
+
+        const objUrl = URL.createObjectURL(compressionResult.compressedFile);
+        replacePreviewUrl(objUrl);
+        setResult(compressionResult);
+        setStage('completed');
+
+        const preferCompressed = compressionResult.isSmaller;
+        setUseCompressed(preferCompressed);
+        onResolutionChange(
+          preferCompressed
+            ? { status: 'ready_compressed', file: compressionResult.compressedFile }
+            : { status: 'ready_original', file: fileToCompress }
+        );
+      } catch (err: any) {
+        // Ignore stale errors from replaced/unmounted jobs
+        if (runIdRef.current !== myRunId) {
+          return;
+        }
+
+        if (err instanceof CompressionCancelledError || controller.signal.aborted) {
+          setStage('cancelled');
+          setStatusMessage('Compression was cancelled.');
+          setUseCompressed(false);
+          setConfirmedOriginal(false);
+          onResolutionChange({
+            status: 'needs_confirmation',
+            file: null,
+            reason: 'cancelled',
+          });
+        } else {
+          setStage('error');
+          setErrorMessage(
+            err?.message ||
+              'Compression failed on this device. Please confirm if you want to upload the original file.'
+          );
+          setUseCompressed(false);
+          setConfirmedOriginal(false);
+          onResolutionChange({
+            status: 'needs_confirmation',
+            file: null,
+            reason: 'error',
+          });
+        }
+      } finally {
+        if (runIdRef.current === myRunId) {
+          abortControllerRef.current = null;
+        }
+      }
+    },
+    [mediaKind, onResolutionChange, replacePreviewUrl]
+  );
+
+  // Automatically start compression immediately whenever originalFile changes
+  useEffect(() => {
+    if (!originalFile) {
+      runIdRef.current += 1;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        terminateFfmpegInstance();
+      }
+      setStage('idle');
+      setProgress(0);
+      setStatusMessage('');
+      setErrorMessage(null);
+      setResult(null);
+      setUseCompressed(false);
+      setConfirmedOriginal(false);
+      replacePreviewUrl(null);
+      onResolutionChange({ status: 'none', file: null });
+      return;
+    }
+
+    const browserSupport = isFfmpegSupported();
+    if (!browserSupport.supported) {
+      runIdRef.current += 1;
+      setStage('error');
+      setProgress(0);
+      setResult(null);
+      setUseCompressed(false);
+      setConfirmedOriginal(false);
+      replacePreviewUrl(null);
+      setErrorMessage(
+        `${browserSupport.reason || 'FFmpeg.wasm is unavailable.'} Confirm below to upload the original file directly.`
+      );
+      onResolutionChange({
+        status: 'needs_confirmation',
+        file: null,
+        reason: 'error',
+      });
+      return;
+    }
+
+    void startCompressionForFile(originalFile);
+
+    return () => {
+      // Cancel active compression & free temporary resources on file replacement or unmount
+      runIdRef.current += 1;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
         terminateFfmpegInstance();
       }
       if (previewUrlRef.current) {
@@ -103,77 +227,13 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
         previewUrlRef.current = null;
       }
     };
-  }, []);
+  }, [originalFile, startCompressionForFile, onResolutionChange, replacePreviewUrl]);
 
   if (!originalFile) return null;
 
-  const handleStartCompression = async () => {
-    if (!originalFile || isCompressing || disabled) return;
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setStage('loading_engine');
-    setProgress(0);
-    setStatusMessage('Preparing FFmpeg.wasm...');
-    setErrorMessage(null);
-    setResult(null);
-    setUseCompressed(false);
-    replacePreviewUrl(null);
-
-    try {
-      const compressor = mediaKind === 'video' ? compressVideoFile : compressAudioFile;
-      const compressionResult = await compressor(originalFile, {
-        signal: controller.signal,
-        onStatus: (msg) => {
-          setStatusMessage(msg);
-          if (msg.toLowerCase().includes('compressing')) {
-            setStage('compressing');
-          }
-        },
-        onProgress: (pct) => {
-          setStage('compressing');
-          setProgress(pct);
-        },
-      });
-
-      if (controller.signal.aborted) {
-        return;
-      }
-
-      const objUrl = URL.createObjectURL(compressionResult.compressedFile);
-      replacePreviewUrl(objUrl);
-      setResult(compressionResult);
-      setStage('completed');
-
-      // Prefer compressed output if it reduced size; otherwise keep original selected by default
-      const shouldUseCompressed = compressionResult.isSmaller;
-      setUseCompressed(shouldUseCompressed);
-      onFileChoiceChange(
-        shouldUseCompressed ? compressionResult.compressedFile : originalFile,
-        shouldUseCompressed
-      );
-    } catch (err: any) {
-      if (err instanceof CompressionCancelledError || controller.signal.aborted) {
-        setStage('cancelled');
-        setStatusMessage('Compression cancelled. Using original file.');
-        setUseCompressed(false);
-        onFileChoiceChange(originalFile, false);
-      } else {
-        setStage('error');
-        setErrorMessage(
-          err?.message || 'Compression failed on this device. You can upload the original file.'
-        );
-        setUseCompressed(false);
-        onFileChoiceChange(originalFile, false);
-      }
-    } finally {
-      abortControllerRef.current = null;
-    }
-  };
-
   const handleCancelCompression = () => {
     if (!isCompressing) return;
+    runIdRef.current += 1;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -181,17 +241,46 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
     terminateFfmpegInstance();
     setStage('cancelled');
     setProgress(0);
-    setStatusMessage('Compression cancelled. Using original file.');
+    setStatusMessage('Compression was cancelled.');
     setUseCompressed(false);
-    onFileChoiceChange(originalFile, false);
+    setConfirmedOriginal(false);
+    onResolutionChange({
+      status: 'needs_confirmation',
+      file: null,
+      reason: 'cancelled',
+    });
+  };
+
+  const handleSkipAndConfirmOriginal = () => {
+    if (!originalFile || disabled) return;
+    runIdRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      terminateFfmpegInstance();
+    }
+    setStage('cancelled');
+    setProgress(0);
+    setStatusMessage('Compression skipped. Original file confirmed for upload.');
+    setUseCompressed(false);
+    setConfirmedOriginal(true);
+    onResolutionChange({ status: 'ready_original', file: originalFile });
+  };
+
+  const handleConfirmOriginalFallback = () => {
+    if (!originalFile || isCompressing || disabled) return;
+    setConfirmedOriginal(true);
+    setUseCompressed(false);
+    onResolutionChange({ status: 'ready_original', file: originalFile });
   };
 
   const handleSelectVersion = (chooseCompressed: boolean) => {
-    if (!result || isCompressing || disabled) return;
+    if (!result || !originalFile || isCompressing || disabled) return;
     setUseCompressed(chooseCompressed);
-    onFileChoiceChange(
-      chooseCompressed ? result.compressedFile : originalFile,
+    onResolutionChange(
       chooseCompressed
+        ? { status: 'ready_compressed', file: result.compressedFile }
+        : { status: 'ready_original', file: originalFile }
     );
   };
 
@@ -205,7 +294,7 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
           </div>
           <div>
             <span className="text-xs font-bold text-neutral-900 block">
-              Client-Side {mediaKind === 'video' ? 'Video' : 'Audio'} Compression (FFmpeg.wasm)
+              Automatic {mediaKind === 'video' ? 'Video' : 'Audio'} Compression (FFmpeg.wasm)
             </span>
             <span className="text-[11px] text-neutral-500 block">
               Original size:{' '}
@@ -217,46 +306,20 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
           </div>
         </div>
 
-        {!isCompressing && supportCheck.supported && (
+        {!isCompressing && supportCheck.supported && (stage === 'error' || stage === 'cancelled') && (
           <button
             type="button"
             disabled={disabled}
-            onClick={handleStartCompression}
+            onClick={() => void startCompressionForFile(originalFile)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-orange-700 bg-orange-50 hover:bg-orange-100 border border-orange-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>
-              {result
-                ? 'Re-compress'
-                : efficiencyCheck?.alreadyEfficient
-                ? 'Compress Anyway'
-                : mediaKind === 'video'
-                ? 'Compress Video'
-                : 'Compress Audio'}
-            </span>
+            <span>Retry Compression</span>
           </button>
         )}
       </div>
 
-      {/* Browser support notice */}
-      {!supportCheck.supported && (
-        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
-          <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-          <span>
-            {supportCheck.reason} Original file will be uploaded directly.
-          </span>
-        </div>
-      )}
-
-      {/* Efficient audio hint */}
-      {stage === 'idle' && efficiencyCheck?.alreadyEfficient && (
-        <div className="p-2.5 rounded-lg bg-emerald-50/80 border border-emerald-200 text-[11px] text-emerald-900 flex items-start gap-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-          <span>{efficiencyCheck.reason}</span>
-        </div>
-      )}
-
-      {/* Active Compression Progress */}
+      {/* Active Automatic Compression Progress */}
       {isCompressing && (
         <div className="p-3 rounded-lg bg-white border border-orange-200 space-y-2.5">
           <div className="flex items-center justify-between gap-2 text-xs">
@@ -276,42 +339,116 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[10px] text-neutral-500">
-              Processing inside Web Worker — UI stays responsive
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span className="text-[11px] font-medium text-orange-800">
+              Compression in progress. Please wait before uploading.
             </span>
-            <button
-              type="button"
-              onClick={handleCancelCompression}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-md transition-colors cursor-pointer"
-            >
-              <XCircle className="w-3.5 h-3.5" />
-              <span>Cancel Compression</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={handleSkipAndConfirmOriginal}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 bg-neutral-100 hover:bg-neutral-200 border border-neutral-200 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <span>Skip &amp; Use Original</span>
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={handleCancelCompression}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Cancelled Notice */}
+      {/* Cancelled Notice & Explicit Original Confirmation */}
       {stage === 'cancelled' && (
-        <div className="p-2.5 rounded-lg bg-neutral-100 border border-neutral-200 text-[11px] text-neutral-700 flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5">
-            <RotateCcw className="w-3.5 h-3.5 text-neutral-500" />
-            <span>{statusMessage}</span>
-          </span>
+        <div
+          className={`p-3 rounded-lg border text-[11px] space-y-2.5 ${
+            confirmedOriginal
+              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            {confirmedOriginal ? (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <RotateCcw className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-0.5">
+              <p className="font-semibold">
+                {confirmedOriginal
+                  ? `Confirmed: Original file (${formatFileSize(originalFile.size)}) selected for upload`
+                  : 'Compression cancelled — confirmation required'}
+              </p>
+              <p>
+                {confirmedOriginal
+                  ? statusMessage
+                  : 'Confirm below if you want to upload the original uncompressed file, or retry compression.'}
+              </p>
+            </div>
+          </div>
+
+          {!confirmedOriginal && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={handleConfirmOriginalFallback}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Confirm &amp; Use Original File</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Failure Notice */}
+      {/* Failure Notice & Explicit Original Confirmation */}
       {stage === 'error' && errorMessage && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-[11px] flex items-start gap-2">
-          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <p className="font-semibold text-red-900">
-              Compression failed — Original file selected for upload
-            </p>
-            <p className="leading-relaxed">{errorMessage}</p>
+        <div
+          className={`p-3 rounded-lg border text-[11px] space-y-2.5 ${
+            confirmedOriginal
+              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-800'
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            {confirmedOriginal ? (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-0.5">
+              <p className="font-semibold">
+                {confirmedOriginal
+                  ? `Confirmed: Original file (${formatFileSize(originalFile.size)}) selected for upload`
+                  : 'Compression failed — confirm fallback to upload original file'}
+              </p>
+              <p className="leading-relaxed">{errorMessage}</p>
+            </div>
           </div>
+
+          {!confirmedOriginal && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={handleConfirmOriginalFallback}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Confirm &amp; Use Original File</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -359,7 +496,9 @@ export const MediaCompressionPanel: React.FC<MediaCompressionPanelProps> = ({
             <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <span>
-                The source file is already compact; re-encoding did not reduce size. Original file is selected by default.
+                {efficiencyCheck?.alreadyEfficient
+                  ? `${efficiencyCheck.reason} Original file is selected by default.`
+                  : 'The source file is already compact; re-encoding did not reduce size. Original file is selected by default.'}
               </span>
             </div>
           )}

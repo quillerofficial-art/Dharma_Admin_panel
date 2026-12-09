@@ -33,7 +33,10 @@ import {
   MAX_MEDIA_SIZE_MB,
   MAX_THUMBNAIL_SIZE_MB,
 } from '../lib/mediaUpload';
-import { MediaCompressionPanel } from './MediaCompressionPanel';
+import {
+  CompressionResolution,
+  MediaCompressionPanel,
+} from './MediaCompressionPanel';
 
 interface VideoUploadModalProps {
   isOpen: boolean;
@@ -105,9 +108,10 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
   // Video & Thumbnail Files
   const [selectedVideoFile, setSelectedVideoFile] = useState<File | null>(null);
-  const [uploadVideoFile, setUploadVideoFile] = useState<File | null>(null);
-  const [isCompressingVideo, setIsCompressingVideo] = useState(false);
+  const [compressionResolution, setCompressionResolution] =
+    useState<CompressionResolution>({ status: 'none', file: null });
   const [validatedVideoMime, setValidatedVideoMime] = useState<string>('');
+  const isSubmittingRef = useRef(false);
   const [selectedThumbnailFile, setSelectedThumbnailFile] = useState<File | null>(null);
   const [validatedThumbnailMime, setValidatedThumbnailMime] = useState<string>('');
   const [thumbnailPreviewUrl, setThumbnailPreviewUrl] = useState<string | null>(null);
@@ -141,11 +145,29 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   const [recoveryState, setRecoveryState] = useState<R2RecoveryState | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
-  const isBusy = stage !== 'idle' || isRecovering || isCompressingVideo;
+  const isBusy = stage !== 'idle' || isRecovering;
+  const isCompressingVideo =
+    Boolean(selectedVideoFile) && compressionResolution.status === 'compressing';
+  const needsCompressionConfirmation =
+    Boolean(selectedVideoFile) && compressionResolution.status === 'needs_confirmation';
 
-  const handleVideoFileChoiceChange = useCallback((chosenFile: File | null) => {
-    setUploadVideoFile(chosenFile);
-  }, []);
+  const handleVideoResolutionChange = useCallback(
+    (resolution: CompressionResolution) => {
+      setCompressionResolution(resolution);
+      if (
+        resolution.status === 'ready_compressed' ||
+        resolution.status === 'ready_original'
+      ) {
+        setErrorMessage((prev) =>
+          prev === 'Compression in progress. Please wait.' ||
+          prev?.startsWith('Compression did not complete')
+            ? null
+            : prev
+        );
+      }
+    },
+    []
+  );
 
   // Manage local object URL for thumbnail preview
   useEffect(() => {
@@ -164,9 +186,9 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    isSubmittingRef.current = false;
     setSelectedVideoFile(null);
-    setUploadVideoFile(null);
-    setIsCompressingVideo(false);
+    setCompressionResolution({ status: 'none', file: null });
     setValidatedVideoMime('');
     setSelectedThumbnailFile(null);
     setValidatedThumbnailMime('');
@@ -283,7 +305,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
     if (!file) {
       setSelectedVideoFile(null);
-      setUploadVideoFile(null);
+      setCompressionResolution({ status: 'none', file: null });
       setValidatedVideoMime('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -294,7 +316,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     const validation = validateVideoFile(file);
     if (!validation.valid) {
       setSelectedVideoFile(null);
-      setUploadVideoFile(null);
+      setCompressionResolution({ status: 'none', file: null });
       setValidatedVideoMime('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -305,8 +327,9 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       return;
     }
 
+    // Synchronously mark as compressing so there is never a stale ready window on file replacement
+    setCompressionResolution({ status: 'compressing', file: null });
     setSelectedVideoFile(file);
-    setUploadVideoFile(file);
     setValidatedVideoMime(validation.contentType || 'video/mp4');
 
     if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
@@ -562,7 +585,22 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       }
     }
 
-    const videoFileToUpload = selectedVideoFile ? uploadVideoFile || selectedVideoFile : null;
+    const videoFileToUpload =
+      selectedVideoFile &&
+      (compressionResolution.status === 'ready_compressed' ||
+        compressionResolution.status === 'ready_original')
+        ? compressionResolution.file
+        : null;
+
+    if (selectedVideoFile && !videoFileToUpload) {
+      const msg =
+        compressionResolution.status === 'compressing'
+          ? 'Compression in progress. Please wait.'
+          : 'Compression did not complete. Please confirm using the original file or retry compression.';
+      setErrorMessage(msg);
+      toast.error(msg, { id: 'video-compression-gate' });
+      return;
+    }
 
     if (videoFileToUpload) {
       const videoValidation = validateVideoFile(videoFileToUpload);
@@ -584,6 +622,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       }
     }
 
+    isSubmittingRef.current = true;
     const newlyUploadedUrls: string[] = [];
 
     try {
@@ -731,13 +770,34 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
       setErrorMessage(actualError);
     } finally {
+      isSubmittingRef.current = false;
       setStage('idle');
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isBusy) return;
+    if (isBusy || isSubmittingRef.current) return;
+
+    if (selectedVideoFile) {
+      if (compressionResolution.status === 'compressing') {
+        const msg = 'Compression in progress. Please wait.';
+        setErrorMessage(msg);
+        toast(msg, { id: 'video-compression-wait' });
+        return;
+      }
+
+      if (
+        compressionResolution.status !== 'ready_compressed' &&
+        compressionResolution.status !== 'ready_original'
+      ) {
+        const msg =
+          'Compression did not complete. Please confirm using the original file or retry compression.';
+        setErrorMessage(msg);
+        toast.error(msg, { id: 'video-compression-confirm' });
+        return;
+      }
+    }
 
     setErrorMessage(null);
 
@@ -747,7 +807,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     }
 
     // Create Mode validation
-    const videoFileToUpload = uploadVideoFile || selectedVideoFile;
+    const videoFileToUpload =
+      compressionResolution.status === 'ready_compressed' ||
+      compressionResolution.status === 'ready_original'
+        ? compressionResolution.file
+        : null;
     const videoValidation = validateVideoFile(videoFileToUpload);
     if (!videoValidation.valid || !videoFileToUpload) {
       const msg = videoValidation.error || 'Please select a valid MP4, WEBM, or MOV video file.';
@@ -813,6 +877,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       }
     }
 
+    isSubmittingRef.current = true;
     let createdStandaloneContentId: string | null = null;
     let r2Uploaded = false;
     let uploadedPublicUrl = '';
@@ -946,6 +1011,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
         toast.error(actualError);
       }
     } finally {
+      isSubmittingRef.current = false;
       setStage('idle');
     }
   };
@@ -1373,17 +1439,29 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={isBusy || !!recoveryState}
-                    onClick={() => {
-                      handleVideoFileSelect(null);
-                      if (videoInputRef.current) videoInputRef.current.value = '';
-                    }}
-                    className="self-end text-[11px] font-medium text-neutral-500 hover:text-red-600 px-2 py-1 rounded-lg hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    Remove
-                  </button>
+                  <div className="flex items-center justify-end gap-2">
+                    <label
+                      htmlFor="dharma-video-file-input"
+                      className={`text-[11px] font-medium text-orange-600 hover:text-orange-700 px-2 py-1 rounded-lg hover:bg-orange-50 transition-colors ${
+                        isBusy || recoveryState
+                          ? 'opacity-50 pointer-events-none'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      Replace
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isBusy || !!recoveryState}
+                      onClick={() => {
+                        handleVideoFileSelect(null);
+                        if (videoInputRef.current) videoInputRef.current.value = '';
+                      }}
+                      className="text-[11px] font-medium text-neutral-500 hover:text-red-600 px-2 py-1 rounded-lg hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1496,9 +1574,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
               mediaKind="video"
               originalFile={selectedVideoFile}
               durationSeconds={durationSeconds ? Number(durationSeconds) : null}
-              disabled={stage !== 'idle' || isRecovering}
-              onFileChoiceChange={handleVideoFileChoiceChange}
-              onCompressionBusyChange={setIsCompressingVideo}
+              disabled={isBusy}
+              onResolutionChange={handleVideoResolutionChange}
             />
           )}
 
@@ -1742,18 +1819,22 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
               <button
                 type="submit"
                 disabled={isBusy || (!isEditMode && (!selectedVideoFile || !selectedThumbnailFile))}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 active:bg-orange-800 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                aria-disabled={isBusy || isCompressingVideo || needsCompressionConfirmation}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isCompressingVideo || needsCompressionConfirmation
+                    ? 'bg-orange-400 hover:bg-orange-500 cursor-pointer'
+                    : 'bg-orange-600 hover:bg-orange-700 active:bg-orange-800 cursor-pointer'
+                }`}
               >
                 {isBusy ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>
-                      {isCompressingVideo
-                        ? 'Compressing...'
-                        : isEditMode
-                        ? 'Saving...'
-                        : 'Uploading...'}
-                    </span>
+                    <span>{isEditMode ? 'Saving...' : 'Uploading...'}</span>
+                  </>
+                ) : isCompressingVideo ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Compressing...</span>
                   </>
                 ) : (
                   <>

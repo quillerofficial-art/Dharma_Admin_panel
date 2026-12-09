@@ -30,7 +30,10 @@ import {
   formatFileSize,
   MAX_MEDIA_SIZE_MB,
 } from '../lib/mediaUpload';
-import { MediaCompressionPanel } from './MediaCompressionPanel';
+import {
+  CompressionResolution,
+  MediaCompressionPanel,
+} from './MediaCompressionPanel';
 
 interface AudioUploadModalProps {
   isOpen: boolean;
@@ -99,9 +102,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
   // Shared Audio File & Metadata fields
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [uploadAudioFile, setUploadAudioFile] = useState<File | null>(null);
-  const [isCompressingAudio, setIsCompressingAudio] = useState(false);
+  const [compressionResolution, setCompressionResolution] =
+    useState<CompressionResolution>({ status: 'none', file: null });
   const [validatedMimeType, setValidatedMimeType] = useState<string>('');
+  const isSubmittingRef = useRef(false);
   const [language, setLanguage] = useState<AudioLanguage>('hi');
   const [durationSeconds, setDurationSeconds] = useState<string>('');
   const [isExtractingDuration, setIsExtractingDuration] = useState(false);
@@ -129,11 +133,28 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   const [recoveryState, setRecoveryState] = useState<R2RecoveryState | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
-  const isBusy = stage !== 'idle' || isRecovering || isCompressingAudio;
+  const isBusy = stage !== 'idle' || isRecovering;
+  const isCompressingAudio = Boolean(selectedFile) && compressionResolution.status === 'compressing';
+  const needsCompressionConfirmation =
+    Boolean(selectedFile) && compressionResolution.status === 'needs_confirmation';
 
-  const handleAudioFileChoiceChange = useCallback((chosenFile: File | null) => {
-    setUploadAudioFile(chosenFile);
-  }, []);
+  const handleAudioResolutionChange = useCallback(
+    (resolution: CompressionResolution) => {
+      setCompressionResolution(resolution);
+      if (
+        resolution.status === 'ready_compressed' ||
+        resolution.status === 'ready_original'
+      ) {
+        setErrorMessage((prev) =>
+          prev === 'Compression in progress. Please wait.' ||
+          prev?.startsWith('Compression did not complete')
+            ? null
+            : prev
+        );
+      }
+    },
+    []
+  );
 
   // Reset or populate modal when opened
   useEffect(() => {
@@ -141,9 +162,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       return;
     }
 
+    isSubmittingRef.current = false;
     setSelectedFile(null);
-    setUploadAudioFile(null);
-    setIsCompressingAudio(false);
+    setCompressionResolution({ status: 'none', file: null });
     setValidatedMimeType('');
     setIsExtractingDuration(false);
     setDurationWarning(null);
@@ -255,7 +276,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
     if (!file) {
       setSelectedFile(null);
-      setUploadAudioFile(null);
+      setCompressionResolution({ status: 'none', file: null });
       setValidatedMimeType('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -266,7 +287,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     const validation = validateAudioFile(file);
     if (!validation.valid) {
       setSelectedFile(null);
-      setUploadAudioFile(null);
+      setCompressionResolution({ status: 'none', file: null });
       setValidatedMimeType('');
       if (!isEditMode) {
         setDurationSeconds('');
@@ -280,8 +301,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
 
     const mimeType = validation.contentType || 'audio/mpeg';
+    // Synchronously mark as compressing so there is never a stale ready window on file replacement
+    setCompressionResolution({ status: 'compressing', file: null });
     setSelectedFile(file);
-    setUploadAudioFile(file);
     setValidatedMimeType(mimeType);
 
     if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
@@ -501,7 +523,22 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       }
     }
 
-    const fileToUpload = selectedFile ? uploadAudioFile || selectedFile : null;
+    const fileToUpload =
+      selectedFile &&
+      (compressionResolution.status === 'ready_compressed' ||
+        compressionResolution.status === 'ready_original')
+        ? compressionResolution.file
+        : null;
+
+    if (selectedFile && !fileToUpload) {
+      const msg =
+        compressionResolution.status === 'compressing'
+          ? 'Compression in progress. Please wait.'
+          : 'Compression did not complete. Please confirm using the original file or retry compression.';
+      setErrorMessage(msg);
+      toast.error(msg, { id: 'audio-compression-gate' });
+      return;
+    }
 
     if (fileToUpload) {
       const validation = validateAudioFile(fileToUpload);
@@ -513,6 +550,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       }
     }
 
+    isSubmittingRef.current = true;
     let newlyUploadedUrl = '';
 
     try {
@@ -621,13 +659,34 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
       setErrorMessage(actualError);
     } finally {
+      isSubmittingRef.current = false;
       setStage('idle');
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isBusy) return;
+    if (isBusy || isSubmittingRef.current) return;
+
+    if (selectedFile) {
+      if (compressionResolution.status === 'compressing') {
+        const msg = 'Compression in progress. Please wait.';
+        setErrorMessage(msg);
+        toast(msg, { id: 'audio-compression-wait' });
+        return;
+      }
+
+      if (
+        compressionResolution.status !== 'ready_compressed' &&
+        compressionResolution.status !== 'ready_original'
+      ) {
+        const msg =
+          'Compression did not complete. Please confirm using the original file or retry compression.';
+        setErrorMessage(msg);
+        toast.error(msg, { id: 'audio-compression-confirm' });
+        return;
+      }
+    }
 
     setErrorMessage(null);
 
@@ -637,7 +696,11 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
 
     // Create Mode: Validate chosen audio file strictly BEFORE uploading
-    const fileToUpload = uploadAudioFile || selectedFile;
+    const fileToUpload =
+      compressionResolution.status === 'ready_compressed' ||
+      compressionResolution.status === 'ready_original'
+        ? compressionResolution.file
+        : null;
     const validation = validateAudioFile(fileToUpload);
     if (!validation.valid || !fileToUpload || !validation.contentType) {
       const msg = validation.error || 'Please select a valid MP3, WAV, or M4A audio file.';
@@ -688,6 +751,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       }
     }
 
+    isSubmittingRef.current = true;
     let createdStandaloneContentId: string | null = null;
     let r2Uploaded = false;
     let uploadedPublicUrl = '';
@@ -807,6 +871,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         toast.error(actualError);
       }
     } finally {
+      isSubmittingRef.current = false;
       setStage('idle');
     }
   };
@@ -1226,17 +1291,29 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={isBusy || !!recoveryState}
-                  onClick={() => {
-                    handleFileSelect(null);
-                    if (fileInputRef.current) fileInputRef.current.value = '';
-                  }}
-                  className="text-xs font-medium text-neutral-500 hover:text-red-600 px-2 py-1 rounded-lg hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  Remove
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <label
+                    htmlFor="dharma-audio-file-input"
+                    className={`text-xs font-medium text-orange-600 hover:text-orange-700 px-2 py-1 rounded-lg hover:bg-orange-50 transition-colors ${
+                      isBusy || recoveryState
+                        ? 'opacity-50 pointer-events-none'
+                        : 'cursor-pointer'
+                    }`}
+                  >
+                    Replace
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isBusy || !!recoveryState}
+                    onClick={() => {
+                      handleFileSelect(null);
+                      if (fileInputRef.current) fileInputRef.current.value = '';
+                    }}
+                    className="text-xs font-medium text-neutral-500 hover:text-red-600 px-2 py-1 rounded-lg hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    Remove
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1246,9 +1323,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   mediaKind="audio"
                   originalFile={selectedFile}
                   durationSeconds={durationSeconds ? Number(durationSeconds) : null}
-                  disabled={stage !== 'idle' || isRecovering}
-                  onFileChoiceChange={handleAudioFileChoiceChange}
-                  onCompressionBusyChange={setIsCompressingAudio}
+                  disabled={isBusy}
+                  onResolutionChange={handleAudioResolutionChange}
                 />
               </div>
             )}
@@ -1471,18 +1547,22 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
               <button
                 type="submit"
                 disabled={isBusy || (!isEditMode && !selectedFile)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 active:bg-orange-800 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                aria-disabled={isBusy || isCompressingAudio || needsCompressionConfirmation}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isCompressingAudio || needsCompressionConfirmation
+                    ? 'bg-orange-400 hover:bg-orange-500 cursor-pointer'
+                    : 'bg-orange-600 hover:bg-orange-700 active:bg-orange-800 cursor-pointer'
+                }`}
               >
                 {isBusy ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>
-                      {isCompressingAudio
-                        ? 'Compressing...'
-                        : isEditMode
-                        ? 'Saving...'
-                        : 'Uploading...'}
-                    </span>
+                    <span>{isEditMode ? 'Saving...' : 'Uploading...'}</span>
+                  </>
+                ) : isCompressingAudio ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Compressing...</span>
                   </>
                 ) : (
                   <>
