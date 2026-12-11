@@ -30,6 +30,7 @@ import {
   deleteR2FilesByUrls,
   formatDuration,
   formatFileSize,
+  getTranslationLanguageForMedia,
   MAX_MEDIA_SIZE_MB,
   MAX_THUMBNAIL_SIZE_MB,
 } from '../lib/mediaUpload';
@@ -83,6 +84,12 @@ const MEDIA_LANGUAGES: Array<{ value: AudioLanguage; label: string; native: stri
   { value: 'sa', label: 'Sanskrit', native: 'संस्कृतम् (sa)' },
 ];
 
+const TITLE_PLACEHOLDERS: Record<'hi' | 'en' | 'mr', string> = {
+  hi: 'भगवद्गीता प्रवचन',
+  en: 'Bhagavad Gita Discourse',
+  mr: 'भगवद्गीता निरूपण',
+};
+
 function generateSlug(text: string): string {
   return text
     .toLowerCase()
@@ -125,9 +132,10 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
   // Standalone Video Fields
   const [videoFormat, setVideoFormat] = useState<VideoFormat | ''>('');
-  const [titleHi, setTitleHi] = useState('');
-  const [titleEn, setTitleEn] = useState('');
-  const [titleMr, setTitleMr] = useState('');
+  const [title, setTitle] = useState('');
+  const [existingTranslations, setExistingTranslations] = useState<
+    Array<{ language: string; title: string }>
+  >([]);
   const [slug, setSlug] = useState('');
   const [autoSlug, setAutoSlug] = useState(true);
 
@@ -208,10 +216,11 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
 
     if (editItem) {
       const standalone = editItem.content_items?.type === 'video';
+      const savedLang = (editItem.language as AudioLanguage) || 'hi';
       setMode(standalone ? 'standalone' : 'attach');
       const savedFormat = editItem.content_items?.video_format;
       setVideoFormat(savedFormat === 'short' || savedFormat === 'long' ? savedFormat : '');
-      setLanguage((editItem.language as AudioLanguage) || 'hi');
+      setLanguage(savedLang);
       setDurationSeconds(
         editItem.duration_seconds !== null && editItem.duration_seconds !== undefined
           ? String(editItem.duration_seconds)
@@ -221,9 +230,13 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       setSelectedContentId(editItem.content_id || '');
 
       const translations = editItem.content_items?.content_translations || [];
-      setTitleHi(translations.find((t) => t.language === 'hi')?.title || '');
-      setTitleEn(translations.find((t) => t.language === 'en')?.title || '');
-      setTitleMr(translations.find((t) => t.language === 'mr')?.title || '');
+      setExistingTranslations(translations);
+
+      const targetTransLang = getTranslationLanguageForMedia(savedLang);
+      const initialTitle =
+        translations.find((t) => t.language === targetTransLang)?.title || '';
+
+      setTitle(initialTitle);
       setSlug(editItem.content_items?.slug || '');
       setAutoSlug(false);
     } else {
@@ -232,9 +245,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       setLanguage('hi');
       setDurationSeconds('');
       setTranscript('');
-      setTitleHi('');
-      setTitleEn('');
-      setTitleMr('');
+      setExistingTranslations([]);
+      setTitle('');
       setSlug('');
       setAutoSlug(true);
       setSelectedContentId('');
@@ -332,7 +344,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     setSelectedVideoFile(file);
     setValidatedVideoMime(validation.contentType || 'video/mp4');
 
-    if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
+    if (!isEditMode && autoSlug && !slug && !title.trim()) {
       const generated = generateSlug(file.name);
       if (generated) setSlug(generated);
     }
@@ -374,12 +386,30 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     setValidatedThumbnailMime(validation.contentType || 'image/jpeg');
   };
 
-  const handleTitleEnChange = (val: string) => {
-    setTitleEn(val);
+  const handleTitleChange = (val: string) => {
+    setTitle(val);
     if (!isEditMode && autoSlug) {
       const generated = generateSlug(val);
       if (generated) {
         setSlug(generated);
+      }
+    }
+  };
+
+  const handleVideoLanguageChange = (nextLang: AudioLanguage) => {
+    const prevTransLang = getTranslationLanguageForMedia(language);
+    const nextTransLang = getTranslationLanguageForMedia(nextLang);
+    setLanguage(nextLang);
+
+    if (isEditMode && prevTransLang !== nextTransLang) {
+      const savedForNext =
+        existingTranslations.find((t) => t.language === nextTransLang)?.title || '';
+      const savedForPrev =
+        existingTranslations.find((t) => t.language === prevTransLang)?.title || '';
+      if (savedForNext) {
+        setTitle(savedForNext);
+      } else if (title.trim() === savedForPrev.trim()) {
+        setTitle('');
       }
     }
   };
@@ -481,60 +511,51 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   };
 
   const saveStandaloneTranslations = async (targetContentId: string) => {
-    const translationRows: Array<{
-      content_id: string;
-      language: 'hi' | 'en' | 'mr';
-      title: string;
-      short_intro: null;
-      body: null;
-    }> = [];
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) return;
 
-    if (titleHi.trim()) {
-      translationRows.push({
-        content_id: targetContentId,
-        language: 'hi',
-        title: titleHi.trim(),
-        short_intro: null,
-        body: null,
-      });
-    }
-    if (titleEn.trim()) {
-      translationRows.push({
-        content_id: targetContentId,
-        language: 'en',
-        title: titleEn.trim(),
-        short_intro: null,
-        body: null,
-      });
-    }
-    if (titleMr.trim()) {
-      translationRows.push({
-        content_id: targetContentId,
-        language: 'mr',
-        title: titleMr.trim(),
-        short_intro: null,
-        body: null,
-      });
-    }
+    const targetLang = getTranslationLanguageForMedia(language);
 
     if (isEditMode) {
-      const { error: delErr } = await supabase
+      const { data: existingRows, error: fetchErr } = await supabase
         .from('content_translations')
-        .delete()
-        .eq('content_id', targetContentId);
-      if (delErr) {
-        throw new Error(`Failed to update video translations: ${delErr.message}`);
+        .select('id')
+        .eq('content_id', targetContentId)
+        .eq('language', targetLang)
+        .limit(1);
+
+      if (fetchErr) {
+        throw new Error(`Failed to check existing video translation: ${fetchErr.message}`);
+      }
+
+      const existingId = existingRows?.[0]?.id;
+      if (existingId) {
+        const { error: updateErr } = await supabase
+          .from('content_translations')
+          .update({ title: trimmedTitle })
+          .eq('id', existingId);
+
+        if (updateErr) {
+          throw new Error(`Failed to update video translation: ${updateErr.message}`);
+        }
+        return;
       }
     }
 
-    if (translationRows.length > 0) {
-      const { error: transErr } = await supabase
-        .from('content_translations')
-        .insert(translationRows);
+    const { error: transErr } = await supabase
+      .from('content_translations')
+      .insert([
+        {
+          content_id: targetContentId,
+          language: targetLang,
+          title: trimmedTitle,
+          short_intro: null,
+          body: null,
+        },
+      ]);
 
-      if (transErr) {
-        throw new Error(`Failed to save video translations: ${transErr.message}`);
-      }
+    if (transErr) {
+      throw new Error(`Failed to save video translation: ${transErr.message}`);
     }
   };
 
@@ -559,15 +580,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
         return;
       }
 
-      const hasAnyTitle =
-        titleHi.trim().length > 0 ||
-        titleEn.trim().length > 0 ||
-        titleMr.trim().length > 0;
-
-      if (!hasAnyTitle) {
-        setErrorMessage(
-          'Please enter a title in at least one language (Hindi, English, or Marathi).'
-        );
+      if (!title.trim()) {
+        setErrorMessage('Please enter a title for this standalone video.');
         return;
       }
 
@@ -846,15 +860,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
         return;
       }
 
-      const hasAnyTitle =
-        titleHi.trim().length > 0 ||
-        titleEn.trim().length > 0 ||
-        titleMr.trim().length > 0;
-
-      if (!hasAnyTitle) {
-        setErrorMessage(
-          'Please enter a title in at least one language (Hindi, English, or Marathi).'
-        );
+      if (!title.trim()) {
+        setErrorMessage('Please enter a title for this standalone video.');
         return;
       }
 
@@ -1582,12 +1589,14 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
           {/* Standalone Video Format, Title & Slug Fields */}
           {((!isEditMode && mode === 'standalone') || isStandaloneEdit) && (
             <div className="space-y-4 p-4 rounded-xl bg-neutral-50/70 border border-neutral-200/80">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-neutral-800">
                   Standalone Video Details &amp; Format
                 </span>
-                <span className="text-[11px] text-neutral-400">
-                  Format &amp; at least one title required
+                <span className="text-[11px] text-neutral-500">
+                  {isEditMode
+                    ? `Saves to ${getTranslationLanguageForMedia(language).toUpperCase()} translation (other languages preserved)`
+                    : `Format & title required (${getTranslationLanguageForMedia(language)})`}
                 </span>
               </div>
 
@@ -1614,48 +1623,23 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                 </select>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                    Title in Hindi (हिन्दी)
-                  </label>
-                  <input
-                    type="text"
-                    value={titleHi}
-                    onChange={(e) => setTitleHi(e.target.value)}
-                    disabled={isBusy || !!recoveryState}
-                    placeholder="भगवद्गीता प्रवचन"
-                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                    Title in English
-                  </label>
-                  <input
-                    type="text"
-                    value={titleEn}
-                    onChange={(e) => handleTitleEnChange(e.target.value)}
-                    disabled={isBusy || !!recoveryState}
-                    placeholder="Bhagavad Gita Discourse"
-                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                    Title in Marathi (मराठी)
-                  </label>
-                  <input
-                    type="text"
-                    value={titleMr}
-                    onChange={(e) => setTitleMr(e.target.value)}
-                    disabled={isBusy || !!recoveryState}
-                    placeholder="भगवद्गीता निरूपण"
-                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                  />
-                </div>
+              <div>
+                <label
+                  htmlFor="dharma-video-title-input"
+                  className="block text-[11px] font-semibold text-neutral-700 mb-1"
+                >
+                  Title ({getTranslationLanguageForMedia(language).toUpperCase()}){' '}
+                  <span className="text-red-500">*</span>
+                </label>
+                <input
+                  id="dharma-video-title-input"
+                  type="text"
+                  value={title}
+                  onChange={(e) => handleTitleChange(e.target.value)}
+                  disabled={isBusy || !!recoveryState}
+                  placeholder={TITLE_PLACEHOLDERS[getTranslationLanguageForMedia(language)]}
+                  className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
+                />
               </div>
 
               <div>
@@ -1667,8 +1651,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                     type="button"
                     disabled={isBusy || !!recoveryState}
                     onClick={() => {
-                      const sourceText = titleEn || selectedVideoFile?.name || '';
-                      const generated = generateSlug(sourceText);
+                      const generated =
+                        generateSlug(title) || generateSlug(selectedVideoFile?.name || '');
                       if (generated) {
                         setSlug(generated);
                         setAutoSlug(true);
@@ -1711,7 +1695,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                 <Globe className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <select
                   value={language}
-                  onChange={(e) => setLanguage(e.target.value as AudioLanguage)}
+                  onChange={(e) => handleVideoLanguageChange(e.target.value as AudioLanguage)}
                   disabled={isBusy || !!recoveryState}
                   className="w-full pl-9 pr-3 py-2 text-xs bg-neutral-50 focus:bg-white border border-neutral-200 rounded-lg text-neutral-900 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 cursor-pointer"
                 >

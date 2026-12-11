@@ -1,6 +1,8 @@
 export {
   MAX_MEDIA_SIZE_MB,
   MAX_MEDIA_SIZE_BYTES,
+  MAX_BULK_AUDIO_SIZE_MB,
+  MAX_BULK_AUDIO_SIZE_BYTES,
   MAX_AUDIO_SIZE_MB,
   MAX_AUDIO_SIZE_BYTES,
   MAX_THUMBNAIL_SIZE_MB,
@@ -22,6 +24,8 @@ export {
   formatDuration,
   formatFileSize,
   getAdminAccessToken,
+  getTranslationLanguageForMedia,
+  generateMediaSlug,
   sanitizeMediaFileName,
   sanitizeAudioFileName,
   uploadAudioViaWorker,

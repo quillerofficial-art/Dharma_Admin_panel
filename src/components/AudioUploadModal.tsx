@@ -28,6 +28,7 @@ import {
   deleteR2FilesByUrls,
   formatDuration,
   formatFileSize,
+  getTranslationLanguageForMedia,
   MAX_MEDIA_SIZE_MB,
 } from '../lib/mediaUpload';
 import {
@@ -78,6 +79,12 @@ const AUDIO_LANGUAGES: Array<{ value: AudioLanguage; label: string; native: stri
   { value: 'sa', label: 'Sanskrit', native: 'संस्कृतम् (sa)' },
 ];
 
+const TITLE_PLACEHOLDERS: Record<'hi' | 'en' | 'mr', string> = {
+  hi: 'गायत्री मंत्र पाठ',
+  en: 'Gayatri Mantra Recitation',
+  mr: 'गायत्री मंत्र पठण',
+};
+
 function generateSlug(text: string): string {
   return text
     .toLowerCase()
@@ -113,9 +120,10 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   const [transcript, setTranscript] = useState('');
 
   // Standalone Audio Fields
-  const [titleHi, setTitleHi] = useState('');
-  const [titleEn, setTitleEn] = useState('');
-  const [titleMr, setTitleMr] = useState('');
+  const [title, setTitle] = useState('');
+  const [existingTranslations, setExistingTranslations] = useState<
+    Array<{ language: string; title: string }>
+  >([]);
   const [slug, setSlug] = useState('');
   const [autoSlug, setAutoSlug] = useState(true);
 
@@ -182,8 +190,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
     if (editItem) {
       const standalone = editItem.content_items?.type === 'audio';
+      const savedLang = (editItem.language as AudioLanguage) || 'hi';
       setMode(standalone ? 'standalone' : 'attach');
-      setLanguage((editItem.language as AudioLanguage) || 'hi');
+      setLanguage(savedLang);
       setDurationSeconds(
         editItem.duration_seconds !== null && editItem.duration_seconds !== undefined
           ? String(editItem.duration_seconds)
@@ -193,9 +202,13 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       setSelectedContentId(editItem.content_id || '');
 
       const translations = editItem.content_items?.content_translations || [];
-      setTitleHi(translations.find((t) => t.language === 'hi')?.title || '');
-      setTitleEn(translations.find((t) => t.language === 'en')?.title || '');
-      setTitleMr(translations.find((t) => t.language === 'mr')?.title || '');
+      setExistingTranslations(translations);
+
+      const targetTransLang = getTranslationLanguageForMedia(savedLang);
+      const initialTitle =
+        translations.find((t) => t.language === targetTransLang)?.title || '';
+
+      setTitle(initialTitle);
       setSlug(editItem.content_items?.slug || '');
       setAutoSlug(false);
     } else {
@@ -203,9 +216,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
       setLanguage('hi');
       setDurationSeconds('');
       setTranscript('');
-      setTitleHi('');
-      setTitleEn('');
-      setTitleMr('');
+      setExistingTranslations([]);
+      setTitle('');
       setSlug('');
       setAutoSlug(true);
       setSelectedContentId('');
@@ -306,7 +318,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     setSelectedFile(file);
     setValidatedMimeType(mimeType);
 
-    if (!isEditMode && autoSlug && !slug && !titleEn.trim()) {
+    if (!isEditMode && autoSlug && !slug && !title.trim()) {
       const generated = generateSlug(file.name);
       if (generated) setSlug(generated);
     }
@@ -325,12 +337,30 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
   };
 
-  const handleTitleEnChange = (val: string) => {
-    setTitleEn(val);
+  const handleTitleChange = (val: string) => {
+    setTitle(val);
     if (!isEditMode && autoSlug) {
       const generated = generateSlug(val);
       if (generated) {
         setSlug(generated);
+      }
+    }
+  };
+
+  const handleAudioLanguageChange = (nextLang: AudioLanguage) => {
+    const prevTransLang = getTranslationLanguageForMedia(language);
+    const nextTransLang = getTranslationLanguageForMedia(nextLang);
+    setLanguage(nextLang);
+
+    if (isEditMode && prevTransLang !== nextTransLang) {
+      const savedForNext =
+        existingTranslations.find((t) => t.language === nextTransLang)?.title || '';
+      const savedForPrev =
+        existingTranslations.find((t) => t.language === prevTransLang)?.title || '';
+      if (savedForNext) {
+        setTitle(savedForNext);
+      } else if (title.trim() === savedForPrev.trim()) {
+        setTitle('');
       }
     }
   };
@@ -424,60 +454,51 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   };
 
   const saveStandaloneTranslations = async (targetContentId: string) => {
-    const translationRows: Array<{
-      content_id: string;
-      language: 'hi' | 'en' | 'mr';
-      title: string;
-      short_intro: null;
-      body: null;
-    }> = [];
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) return;
 
-    if (titleHi.trim()) {
-      translationRows.push({
-        content_id: targetContentId,
-        language: 'hi',
-        title: titleHi.trim(),
-        short_intro: null,
-        body: null,
-      });
-    }
-    if (titleEn.trim()) {
-      translationRows.push({
-        content_id: targetContentId,
-        language: 'en',
-        title: titleEn.trim(),
-        short_intro: null,
-        body: null,
-      });
-    }
-    if (titleMr.trim()) {
-      translationRows.push({
-        content_id: targetContentId,
-        language: 'mr',
-        title: titleMr.trim(),
-        short_intro: null,
-        body: null,
-      });
-    }
+    const targetLang = getTranslationLanguageForMedia(language);
 
     if (isEditMode) {
-      const { error: delErr } = await supabase
+      const { data: existingRows, error: fetchErr } = await supabase
         .from('content_translations')
-        .delete()
-        .eq('content_id', targetContentId);
-      if (delErr) {
-        throw new Error(`Failed to update audio translations: ${delErr.message}`);
+        .select('id')
+        .eq('content_id', targetContentId)
+        .eq('language', targetLang)
+        .limit(1);
+
+      if (fetchErr) {
+        throw new Error(`Failed to check existing audio translation: ${fetchErr.message}`);
+      }
+
+      const existingId = existingRows?.[0]?.id;
+      if (existingId) {
+        const { error: updateErr } = await supabase
+          .from('content_translations')
+          .update({ title: trimmedTitle })
+          .eq('id', existingId);
+
+        if (updateErr) {
+          throw new Error(`Failed to update audio translation: ${updateErr.message}`);
+        }
+        return;
       }
     }
 
-    if (translationRows.length > 0) {
-      const { error: transErr } = await supabase
-        .from('content_translations')
-        .insert(translationRows);
+    const { error: transErr } = await supabase
+      .from('content_translations')
+      .insert([
+        {
+          content_id: targetContentId,
+          language: targetLang,
+          title: trimmedTitle,
+          short_intro: null,
+          body: null,
+        },
+      ]);
 
-      if (transErr) {
-        throw new Error(`Failed to save audio translations: ${transErr.message}`);
-      }
+    if (transErr) {
+      throw new Error(`Failed to save audio translation: ${transErr.message}`);
     }
   };
 
@@ -497,15 +518,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     const isStandalone = editItem.content_items?.type === 'audio';
 
     if (isStandalone) {
-      const hasAnyTitle =
-        titleHi.trim().length > 0 ||
-        titleEn.trim().length > 0 ||
-        titleMr.trim().length > 0;
-
-      if (!hasAnyTitle) {
-        setErrorMessage(
-          'Please enter a title in at least one language (Hindi, English, or Marathi).'
-        );
+      if (!title.trim()) {
+        setErrorMessage('Please enter a title for this standalone audio.');
         return;
       }
 
@@ -720,15 +734,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
 
     if (mode === 'standalone') {
-      const hasAnyTitle =
-        titleHi.trim().length > 0 ||
-        titleEn.trim().length > 0 ||
-        titleMr.trim().length > 0;
-
-      if (!hasAnyTitle) {
-        setErrorMessage(
-          'Please enter a title in at least one language (Hindi, English, or Marathi).'
-        );
+      if (!title.trim()) {
+        setErrorMessage('Please enter a title for this standalone audio.');
         return;
       }
 
@@ -1333,57 +1340,34 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
           {/* Standalone Audio Title & Slug Fields */}
           {((!isEditMode && mode === 'standalone') || isStandaloneEdit) && (
             <div className="space-y-4 p-4 rounded-xl bg-neutral-50/70 border border-neutral-200/80">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-neutral-800">
-                  Standalone Audio Titles & Slug
+                  Standalone Audio Title &amp; Slug
                 </span>
-                <span className="text-[11px] text-neutral-400">
-                  At least one title required
+                <span className="text-[11px] text-neutral-500">
+                  {isEditMode
+                    ? `Saves to ${getTranslationLanguageForMedia(language).toUpperCase()} translation (other languages preserved)`
+                    : `Uses selected Audio Language (${getTranslationLanguageForMedia(language)})`}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                    Title in Hindi (हिन्दी)
-                  </label>
-                  <input
-                    type="text"
-                    value={titleHi}
-                    onChange={(e) => setTitleHi(e.target.value)}
-                    disabled={isBusy || !!recoveryState}
-                    placeholder="गायत्री मंत्र पाठ"
-                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                    Title in English
-                  </label>
-                  <input
-                    type="text"
-                    value={titleEn}
-                    onChange={(e) => handleTitleEnChange(e.target.value)}
-                    disabled={isBusy || !!recoveryState}
-                    placeholder="Gayatri Mantra Recitation"
-                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                    Title in Marathi (मराठी)
-                  </label>
-                  <input
-                    type="text"
-                    value={titleMr}
-                    onChange={(e) => setTitleMr(e.target.value)}
-                    disabled={isBusy || !!recoveryState}
-                    placeholder="गायत्री मंत्र पठण"
-                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                  />
-                </div>
+              <div>
+                <label
+                  htmlFor="dharma-audio-title-input"
+                  className="block text-[11px] font-semibold text-neutral-700 mb-1"
+                >
+                  Title ({getTranslationLanguageForMedia(language).toUpperCase()}){' '}
+                  <span className="text-red-500">*</span>
+                </label>
+                <input
+                  id="dharma-audio-title-input"
+                  type="text"
+                  value={title}
+                  onChange={(e) => handleTitleChange(e.target.value)}
+                  disabled={isBusy || !!recoveryState}
+                  placeholder={TITLE_PLACEHOLDERS[getTranslationLanguageForMedia(language)]}
+                  className="w-full px-3 py-2 text-xs bg-white border border-neutral-200 rounded-lg text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
+                />
               </div>
 
               <div>
@@ -1395,8 +1379,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                     type="button"
                     disabled={isBusy || !!recoveryState}
                     onClick={() => {
-                      const sourceText = titleEn || selectedFile?.name || '';
-                      const generated = generateSlug(sourceText);
+                      const generated =
+                        generateSlug(title) || generateSlug(selectedFile?.name || '');
                       if (generated) {
                         setSlug(generated);
                         setAutoSlug(true);
@@ -1439,7 +1423,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 <Globe className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <select
                   value={language}
-                  onChange={(e) => setLanguage(e.target.value as AudioLanguage)}
+                  onChange={(e) => handleAudioLanguageChange(e.target.value as AudioLanguage)}
                   disabled={isBusy || !!recoveryState}
                   className="w-full pl-9 pr-3 py-2 text-xs bg-neutral-50 focus:bg-white border border-neutral-200 rounded-lg text-neutral-900 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 cursor-pointer"
                 >

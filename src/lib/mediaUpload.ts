@@ -3,6 +3,9 @@ import { supabase } from './supabase';
 export const MAX_MEDIA_SIZE_MB = 100;
 export const MAX_MEDIA_SIZE_BYTES = MAX_MEDIA_SIZE_MB * 1024 * 1024; // 100 MB
 
+export const MAX_BULK_AUDIO_SIZE_MB = 20;
+export const MAX_BULK_AUDIO_SIZE_BYTES = MAX_BULK_AUDIO_SIZE_MB * 1024 * 1024; // 20 MB
+
 // Backwards-compatible alias
 export const MAX_AUDIO_SIZE_MB = MAX_MEDIA_SIZE_MB;
 export const MAX_AUDIO_SIZE_BYTES = MAX_MEDIA_SIZE_BYTES;
@@ -115,9 +118,12 @@ export interface VideoWorkerUploadResponse {
 
 /**
  * Validate an audio File before uploading.
- * Enforces max 100 MB and MP3 / WAV / M4A formats.
+ * Enforces configurable max size (defaults to MAX_MEDIA_SIZE_MB) and MP3 / WAV / M4A formats.
  */
-export function validateAudioFile(file: File | null | undefined): MediaValidationResult {
+export function validateAudioFile(
+  file: File | null | undefined,
+  maxBytes: number = MAX_MEDIA_SIZE_BYTES
+): MediaValidationResult {
   if (!file) {
     return { valid: false, error: 'Please select an audio file to upload.' };
   }
@@ -126,11 +132,12 @@ export function validateAudioFile(file: File | null | undefined): MediaValidatio
     return { valid: false, error: 'The selected audio file is empty (0 bytes).' };
   }
 
-  if (file.size > MAX_MEDIA_SIZE_BYTES) {
+  if (file.size > maxBytes) {
     const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
     return {
       valid: false,
-      error: `File size (${sizeMb} MB) exceeds the maximum allowed limit of ${MAX_MEDIA_SIZE_MB} MB.`,
+      error: `File size (${sizeMb} MB) exceeds the maximum allowed limit of ${limitMb} MB.`,
     };
   }
 
@@ -467,20 +474,71 @@ export function sanitizeAudioFileName(fileName: string): string {
 }
 
 /**
+ * Map a media AudioLanguage ('hi' | 'en' | 'mr' | 'sa') to the matching
+ * content_translations language code ('hi' | 'en' | 'mr').
+ */
+export function getTranslationLanguageForMedia(
+  language: string | undefined | null
+): 'hi' | 'en' | 'mr' {
+  if (language === 'en' || language === 'mr' || language === 'hi') {
+    return language;
+  }
+  return 'hi';
+}
+
+/**
+ * Generate a URL-safe lowercase slug from text or filename.
+ */
+export function generateMediaSlug(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^\w\s-]/g, '')
+    .replace(/[\s_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
  * Internal XHR uploader for Cloudflare Worker FormData requests.
  * Does NOT manually set Content-Type so browser sets multipart/form-data boundary automatically.
  */
 async function postFormDataToWorker(
   formData: FormData,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
 ): Promise<any> {
+  if (signal?.aborted) {
+    throw new Error('Media upload was cancelled.');
+  }
+
   const accessToken = await getAdminAccessToken();
+
+  if (signal?.aborted) {
+    throw new Error('Media upload was cancelled.');
+  }
 
   return new Promise<any>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.withCredentials = false;
     xhr.timeout = 10 * 60 * 1000; // 10 minutes for up to 100 MB media uploads
     xhr.open('POST', MEDIA_UPLOAD_WORKER_URL, true);
+
+    const handleAbortSignal = () => {
+      if (xhr.readyState !== XMLHttpRequest.DONE) {
+        xhr.abort();
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', handleAbortSignal, { once: true });
+    }
+
+    const cleanupSignal = () => {
+      if (signal) {
+        signal.removeEventListener('abort', handleAbortSignal);
+      }
+    };
 
     // IMPORTANT: Only set Authorization. Do NOT manually set Content-Type so the browser
     // automatically sets multipart/form-data with the generated boundary.
@@ -494,6 +552,7 @@ async function postFormDataToWorker(
     };
 
     xhr.onload = () => {
+      cleanupSignal();
       const rawText = typeof xhr.responseText === 'string' ? xhr.responseText : '';
       let payload: any = null;
       try {
@@ -542,6 +601,7 @@ async function postFormDataToWorker(
     };
 
     xhr.onerror = () => {
+      cleanupSignal();
       reject(
         new Error(
           'Network error while uploading media to the Cloudflare Worker API. Please check your internet connection and try again.'
@@ -550,10 +610,12 @@ async function postFormDataToWorker(
     };
 
     xhr.ontimeout = () => {
+      cleanupSignal();
       reject(new Error('Media upload timed out after 10 minutes.'));
     };
 
     xhr.onabort = () => {
+      cleanupSignal();
       reject(new Error('Media upload was cancelled.'));
     };
 
@@ -567,7 +629,8 @@ async function postFormDataToWorker(
  */
 export async function uploadAudioViaWorker(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
 ): Promise<AudioWorkerUploadResponse> {
   const fileName = sanitizeMediaFileName(file.name, 'audio.mp3');
 
@@ -576,7 +639,7 @@ export async function uploadAudioViaWorker(
   formData.append('fileName', fileName);
   formData.append('mediaType', 'audio');
 
-  const payload = await postFormDataToWorker(formData, onProgress);
+  const payload = await postFormDataToWorker(formData, onProgress, signal);
 
   const publicUrl =
     typeof payload?.publicUrl === 'string' ? payload.publicUrl.trim() : '';
@@ -605,7 +668,8 @@ export async function uploadVideoViaWorker(
     videoFile?: File | null;
     thumbnailFile?: File | null;
   },
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
 ): Promise<VideoWorkerUploadResponse> {
   const { videoFile, thumbnailFile } = params;
 
@@ -627,7 +691,7 @@ export async function uploadVideoViaWorker(
   formData.append('fileName', fileName);
   formData.append('mediaType', 'video');
 
-  const payload = await postFormDataToWorker(formData, onProgress);
+  const payload = await postFormDataToWorker(formData, onProgress, signal);
 
   const publicUrl =
     typeof payload?.publicUrl === 'string' ? payload.publicUrl.trim() : '';

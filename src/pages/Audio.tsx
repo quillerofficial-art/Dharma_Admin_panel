@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Headphones,
   UploadCloud,
@@ -17,11 +17,15 @@ import {
   X,
   RotateCcw,
   Pencil,
+  ChevronLeft,
+  ChevronRight,
+  Layers,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import { ContentMediaItem } from '../types';
 import { AudioUploadModal } from '../components/AudioUploadModal';
+import { BulkAudioUploadModal } from '../components/BulkAudioUploadModal';
 import {
   deleteR2FilesByUrls,
   extractR2ObjectKey,
@@ -44,19 +48,41 @@ const LANGUAGE_BADGE_STYLES: Record<string, string> = {
   sa: 'bg-purple-50 text-purple-700 border-purple-200',
 };
 
+const AUDIO_PAGE_SIZE = 10;
+
+interface MediaStats {
+  total: number;
+  standalone: number;
+  linked: number;
+  languages: number;
+}
+
 const Audio: React.FC = () => {
   const [items, setItems] = useState<ContentMediaItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Filters
+  // Summary Stats (fetched via count-only HEAD queries, never full library load)
+  const [stats, setStats] = useState<MediaStats>({
+    total: 0,
+    standalone: 0,
+    linked: 0,
+    languages: 0,
+  });
+  const [statsLoading, setStatsLoading] = useState(true);
+
+  // Filters & Pagination
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<'all' | 'standalone' | 'linked'>('all');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [totalCount, setTotalCount] = useState<number>(0);
 
-  // Upload / Edit modal
+  // Upload / Edit modal & Bulk Upload modal
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<ContentMediaItem | null>(null);
 
   // Copy state
@@ -73,8 +99,59 @@ const Audio: React.FC = () => {
 
   // Track active audio element so only one preview plays at a time
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Request counter to discard stale out-of-order responses
+  const fetchRequestIdRef = useRef(0);
+
+  // Debounce search input and reset to page 1 when search changes
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed === debouncedSearch) return;
+    const timer = window.setTimeout(() => {
+      setCurrentPage(1);
+      setDebouncedSearch(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, debouncedSearch]);
+
+  const fetchAudioStats = async () => {
+    try {
+      setStatsLoading(true);
+      const langs = ['hi', 'en', 'mr', 'sa'];
+      const [totalRes, standaloneRes, ...langRes] = await Promise.all([
+        supabase
+          .from('content_media')
+          .select('id', { count: 'exact', head: true })
+          .eq('media_type', 'audio'),
+        supabase
+          .from('content_media')
+          .select('id, content_items!inner(id)', { count: 'exact', head: true })
+          .eq('media_type', 'audio')
+          .eq('content_items.type', 'audio'),
+        ...langs.map((lang) =>
+          supabase
+            .from('content_media')
+            .select('id', { count: 'exact', head: true })
+            .eq('media_type', 'audio')
+            .eq('language', lang)
+        ),
+      ]);
+
+      const total = totalRes.count ?? 0;
+      const standalone = standaloneRes.count ?? 0;
+      const linked = Math.max(0, total - standalone);
+      const languages = langRes.filter((res) => (res.count ?? 0) > 0).length;
+
+      setStats({ total, standalone, linked, languages });
+    } catch (err) {
+      console.warn('Error fetching audio summary stats:', err);
+    } finally {
+      setStatsLoading(false);
+    }
+  };
 
   const fetchAudioMedia = async (isManualRefresh = false) => {
+    const reqId = ++fetchRequestIdRef.current;
+
     try {
       if (isManualRefresh) {
         setRefreshing(true);
@@ -83,7 +160,37 @@ const Audio: React.FC = () => {
       }
       setError(null);
 
-      const { data, error: queryError } = await supabase
+      if (activeAudioRef.current) {
+        activeAudioRef.current.pause();
+        activeAudioRef.current = null;
+      }
+
+      const needsInnerContentJoin = modeFilter !== 'all';
+      const contentJoinClause = needsInnerContentJoin
+        ? `content_items!inner (
+            id,
+            type,
+            slug,
+            status,
+            content_translations (
+              language,
+              title,
+              short_intro
+            )
+          )`
+        : `content_items (
+            id,
+            type,
+            slug,
+            status,
+            content_translations (
+              language,
+              title,
+              short_intro
+            )
+          )`;
+
+      let query = supabase
         .from('content_media')
         .select(
           `
@@ -96,21 +203,68 @@ const Audio: React.FC = () => {
           duration_seconds,
           transcript,
           created_at,
-          content_items (
-            id,
-            type,
-            slug,
-            status,
-            content_translations (
-              language,
-              title,
-              short_intro
-            )
-          )
-        `
+          ${contentJoinClause}
+        `,
+          { count: 'exact' }
         )
-        .eq('media_type', 'audio')
-        .order('created_at', { ascending: false });
+        .eq('media_type', 'audio');
+
+      if (languageFilter !== 'all') {
+        query = query.eq('language', languageFilter);
+      }
+
+      if (modeFilter === 'standalone') {
+        query = query.eq('content_items.type', 'audio');
+      } else if (modeFilter === 'linked') {
+        query = query.neq('content_items.type', 'audio');
+      }
+
+      if (debouncedSearch) {
+        const cleanTerm = debouncedSearch.replace(/[,()]/g, ' ').trim();
+        if (cleanTerm) {
+          const [transRes, itemsRes] = await Promise.all([
+            supabase
+              .from('content_translations')
+              .select('content_id')
+              .ilike('title', `%${cleanTerm}%`)
+              .limit(400),
+            supabase
+              .from('content_items')
+              .select('id')
+              .or(`slug.ilike.%${cleanTerm}%,type.ilike.%${cleanTerm}%`)
+              .limit(400),
+          ]);
+
+          if (reqId !== fetchRequestIdRef.current) return;
+
+          const matchedContentIds = Array.from(
+            new Set([
+              ...(transRes.data || []).map((r: any) => r.content_id).filter(Boolean),
+              ...(itemsRes.data || []).map((r: any) => r.id).filter(Boolean),
+            ])
+          );
+
+          const orClauses = [
+            `transcript.ilike.%${cleanTerm}%`,
+            `media_url.ilike.%${cleanTerm}%`,
+            `language.ilike.%${cleanTerm}%`,
+          ];
+          if (matchedContentIds.length > 0) {
+            orClauses.push(`content_id.in.(${matchedContentIds.slice(0, 400).join(',')})`);
+          }
+          query = query.or(orClauses.join(','));
+        }
+      }
+
+      const from = (currentPage - 1) * AUDIO_PAGE_SIZE;
+      const to = from + AUDIO_PAGE_SIZE - 1;
+
+      const { data, count, error: queryError } = await query
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to);
+
+      if (reqId !== fetchRequestIdRef.current) return;
 
       if (queryError) throw queryError;
 
@@ -122,17 +276,21 @@ const Audio: React.FC = () => {
       })) as ContentMediaItem[];
 
       setItems(normalized);
+      setTotalCount(count ?? 0);
     } catch (err: any) {
+      if (reqId !== fetchRequestIdRef.current) return;
       console.error('Error loading audio records:', err);
       setError(err?.message || 'Failed to load audio records from content_media.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqId === fetchRequestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchAudioMedia();
+    fetchAudioStats();
     return () => {
       if (activeAudioRef.current) {
         activeAudioRef.current.pause();
@@ -140,6 +298,11 @@ const Audio: React.FC = () => {
       }
     };
   }, []);
+
+  useEffect(() => {
+    fetchAudioMedia();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPage, debouncedSearch, languageFilter, modeFilter]);
 
   const getDisplayTitle = (item: ContentMediaItem): string => {
     const translations = item.content_items?.content_translations || [];
@@ -172,58 +335,20 @@ const Audio: React.FC = () => {
     return item.content_items?.type === 'audio';
   };
 
-  // Summary Metrics
-  const stats = useMemo(() => {
-    const total = items.length;
-    const standalone = items.filter((item) => isStandaloneItem(item)).length;
-    const linked = total - standalone;
-    const languages = new Set(items.map((item) => item.language).filter(Boolean)).size;
-    return { total, standalone, linked, languages };
-  }, [items]);
-
-  // Filtered list
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-
-    return items.filter((item) => {
-      if (languageFilter !== 'all' && item.language !== languageFilter) {
-        return false;
-      }
-
-      const standalone = isStandaloneItem(item);
-      if (modeFilter === 'standalone' && !standalone) return false;
-      if (modeFilter === 'linked' && standalone) return false;
-
-      if (!q) return true;
-
-      const translations = item.content_items?.content_translations || [];
-      const matchesTitle = translations.some((t) =>
-        (t.title || '').toLowerCase().includes(q)
-      );
-      const matchesSlug = (item.content_items?.slug || '').toLowerCase().includes(q);
-      const matchesType = (item.content_items?.type || '').toLowerCase().includes(q);
-      const matchesTranscript = (item.transcript || '').toLowerCase().includes(q);
-      const matchesLang = (item.language || '').toLowerCase().includes(q);
-      const matchesUrl = (item.media_url || '').toLowerCase().includes(q);
-
-      return (
-        matchesTitle ||
-        matchesSlug ||
-        matchesType ||
-        matchesTranscript ||
-        matchesLang ||
-        matchesUrl
-      );
-    });
-  }, [items, searchQuery, languageFilter, modeFilter]);
+  const totalPages = Math.max(1, Math.ceil(totalCount / AUDIO_PAGE_SIZE));
 
   const hasActiveFilters =
-    searchQuery.trim() !== '' || languageFilter !== 'all' || modeFilter !== 'all';
+    debouncedSearch !== '' ||
+    searchQuery.trim() !== '' ||
+    languageFilter !== 'all' ||
+    modeFilter !== 'all';
 
   const handleClearFilters = () => {
     setSearchQuery('');
+    setDebouncedSearch('');
     setLanguageFilter('all');
     setModeFilter('all');
+    setCurrentPage(1);
   };
 
   const handleCopyUrl = async (item: ContentMediaItem) => {
@@ -324,10 +449,15 @@ const Audio: React.FC = () => {
         }
       }
 
-      setItems((prev) => prev.filter((item) => item.id !== deleteTarget.id));
       toast.success('Audio file deleted from Cloudflare R2 and database');
       setDeleteTarget(null);
       setDeleteStep('idle');
+      fetchAudioStats();
+      if (items.length === 1 && currentPage > 1) {
+        setCurrentPage((p) => p - 1);
+      } else {
+        fetchAudioMedia(true);
+      }
     } catch (err: any) {
       console.error('Audio deletion failed:', err);
       const message =
@@ -369,15 +499,27 @@ const Audio: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => fetchAudioMedia(true)}
+            onClick={() => {
+              fetchAudioMedia(true);
+              fetchAudioStats();
+            }}
             disabled={loading || refreshing}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-neutral-700 bg-white border border-neutral-200 rounded-lg hover:bg-neutral-50 transition-colors disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={cn('w-3.5 h-3.5', refreshing && 'animate-spin')} />
             <span>Refresh</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsBulkModalOpen(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-orange-700 bg-orange-50 hover:bg-orange-100 border border-orange-200 rounded-lg transition-colors cursor-pointer"
+          >
+            <Layers className="w-4 h-4" />
+            <span>Bulk Upload Audio</span>
           </button>
 
           <button
@@ -401,7 +543,7 @@ const Audio: React.FC = () => {
             </div>
           </div>
           <p className="text-2xl font-bold text-neutral-900 mt-2">
-            {loading ? '—' : stats.total}
+            {statsLoading ? '—' : stats.total}
           </p>
           <p className="text-[11px] text-neutral-400 mt-0.5">Stored in content_media</p>
         </div>
@@ -414,7 +556,7 @@ const Audio: React.FC = () => {
             </div>
           </div>
           <p className="text-2xl font-bold text-neutral-900 mt-2">
-            {loading ? '—' : stats.standalone}
+            {statsLoading ? '—' : stats.standalone}
           </p>
           <p className="text-[11px] text-neutral-400 mt-0.5">Independent audio tracks</p>
         </div>
@@ -427,7 +569,7 @@ const Audio: React.FC = () => {
             </div>
           </div>
           <p className="text-2xl font-bold text-neutral-900 mt-2">
-            {loading ? '—' : stats.linked}
+            {statsLoading ? '—' : stats.linked}
           </p>
           <p className="text-[11px] text-neutral-400 mt-0.5">Attached narrations</p>
         </div>
@@ -440,7 +582,7 @@ const Audio: React.FC = () => {
             </div>
           </div>
           <p className="text-2xl font-bold text-neutral-900 mt-2">
-            {loading ? '—' : stats.languages}
+            {statsLoading ? '—' : stats.languages}
           </p>
           <p className="text-[11px] text-neutral-400 mt-0.5">HI, EN, MR & Sanskrit</p>
         </div>
@@ -465,7 +607,10 @@ const Audio: React.FC = () => {
           <div className="w-full md:w-44">
             <select
               value={languageFilter}
-              onChange={(e) => setLanguageFilter(e.target.value)}
+              onChange={(e) => {
+                setCurrentPage(1);
+                setLanguageFilter(e.target.value);
+              }}
               aria-label="Filter by language"
               className="w-full px-3 py-2 text-xs bg-neutral-50 border border-neutral-200 rounded-lg focus:outline-none focus:bg-white focus:border-orange-500 focus:ring-2 focus:ring-orange-500/15"
             >
@@ -481,9 +626,10 @@ const Audio: React.FC = () => {
           <div className="w-full md:w-44">
             <select
               value={modeFilter}
-              onChange={(e) =>
-                setModeFilter(e.target.value as 'all' | 'standalone' | 'linked')
-              }
+              onChange={(e) => {
+                setCurrentPage(1);
+                setModeFilter(e.target.value as 'all' | 'standalone' | 'linked');
+              }}
               aria-label="Filter by audio mode"
               className="w-full px-3 py-2 text-xs bg-neutral-50 border border-neutral-200 rounded-lg focus:outline-none focus:bg-white focus:border-orange-500 focus:ring-2 focus:ring-orange-500/15"
             >
@@ -538,8 +684,7 @@ const Audio: React.FC = () => {
             </span>
             {!loading && (
               <span className="px-2 py-0.5 text-[11px] font-medium bg-neutral-100 text-neutral-600 rounded-full">
-                {filteredItems.length}
-                {hasActiveFilters ? ` of ${items.length}` : ''}
+                {totalCount} {totalCount === 1 ? 'record' : 'records'}
               </span>
             )}
           </div>
@@ -590,7 +735,7 @@ const Audio: React.FC = () => {
                     </td>
                   </tr>
                 ))
-              ) : filteredItems.length === 0 ? (
+              ) : items.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-14 px-4 text-center">
                     <div className="w-12 h-12 rounded-2xl bg-orange-50 border border-orange-100 text-orange-600 flex items-center justify-center mx-auto mb-3">
@@ -630,7 +775,7 @@ const Audio: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                filteredItems.map((item) => {
+                items.map((item) => {
                   const title = getDisplayTitle(item);
                   const secondaryTitles = getSecondaryTitles(item, title);
                   const standalone = isStandaloneItem(item);
@@ -822,6 +967,49 @@ const Audio: React.FC = () => {
             </tbody>
           </table>
         </div>
+
+        {/* Pagination Bar */}
+        {totalCount > 0 && (
+          <div className="px-4 py-3 bg-neutral-50/80 border-t border-neutral-200/80 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-neutral-500">
+            <div>
+              Showing{' '}
+              <span className="font-semibold text-neutral-900">
+                {(currentPage - 1) * AUDIO_PAGE_SIZE + 1}
+              </span>{' '}
+              to{' '}
+              <span className="font-semibold text-neutral-900">
+                {Math.min(currentPage * AUDIO_PAGE_SIZE, totalCount)}
+              </span>{' '}
+              of <span className="font-semibold text-neutral-900">{totalCount}</span> records
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={currentPage === 1 || loading || refreshing}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-300 bg-white text-neutral-700 font-medium hover:bg-neutral-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Previous</span>
+              </button>
+
+              <span className="px-2.5 py-1 font-medium text-neutral-700">
+                Page {currentPage} of {totalPages}
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                disabled={currentPage >= totalPages || loading || refreshing}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-300 bg-white text-neutral-700 font-medium hover:bg-neutral-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Upload / Edit Audio Modal */}
@@ -830,7 +1018,26 @@ const Audio: React.FC = () => {
         editItem={editingItem}
         onClose={closeUploadModal}
         onSuccess={() => {
-          fetchAudioMedia(true);
+          fetchAudioStats();
+          if (!editingItem && currentPage !== 1) {
+            setCurrentPage(1);
+          } else {
+            fetchAudioMedia(true);
+          }
+        }}
+      />
+
+      {/* Bulk Audio Upload Modal */}
+      <BulkAudioUploadModal
+        isOpen={isBulkModalOpen}
+        onClose={() => setIsBulkModalOpen(false)}
+        onSuccess={() => {
+          fetchAudioStats();
+          if (currentPage !== 1) {
+            setCurrentPage(1);
+          } else {
+            fetchAudioMedia(true);
+          }
         }}
       />
 
